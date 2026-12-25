@@ -22,6 +22,35 @@ class UITests(unittest.TestCase):
         app.work = lambda job, done, **kwargs: done(job())
         return app
 
+    def test_compact_window_keeps_all_icon_actions_visible_at_minimum_size(self):
+        app = self.recovery_app()
+        self.assertEqual(app.current_page, "App folders")
+        app.attributes("-alpha", 0)
+        app.deiconify()
+        width, height = app.minsize()
+        app.geometry(f"{width}x{height}")
+        for name, page in app.pages.items():
+            app.show_page(name)
+            app.update()
+            for button in app.action_buttons:
+                if not str(button).startswith(str(page) + "."):
+                    continue
+                with self.subTest(page=name, action=button.cget("text")):
+                    self.assertTrue(button.winfo_ismapped())
+                    self.assertEqual(str(button.cget("compound")), "image")
+                    self.assertTrue(button.cget("image"))
+                    self.assertTrue(button.tooltip.text)
+                    self.assertGreaterEqual(button.winfo_rootx(), app.winfo_rootx())
+                    self.assertLessEqual(button.winfo_rootx() + button.winfo_width(), app.winfo_rootx() + app.winfo_width())
+                    self.assertLessEqual(button.winfo_rooty() + button.winfo_height(), app.winfo_rooty() + app.winfo_height())
+        app.show_page("Recovery")
+        app.update()
+        clear = next(button for button in app.action_buttons if button.cget("text") == "Clear completed history…")
+        clear.tooltip.show()
+        self.assertTrue(clear.tooltip.window.winfo_exists())
+        self.assertEqual(clear.tooltip.window.winfo_children()[0].cget("text"), "Clear completed history")
+        clear.tooltip.hide()
+
     def test_mixed_selection_deletes_only_pending_originals(self):
         app = self.recovery_app()
         local = app.profile / "AppData" / "Local"

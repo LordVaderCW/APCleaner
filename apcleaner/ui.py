@@ -11,6 +11,7 @@ from tkinter import filedialog, messagebox, ttk
 import traceback
 
 from . import __version__, registry, windows
+from .icons import button as icon_button, icon, pixels, Tooltip
 from .core import (Cancelled, Folder, Manager, SafetyError, Scan, Store,
                    can_discard, format_size, manifest_size, plain_path, recovery_size, roots_for, scan_roots)
 
@@ -18,49 +19,82 @@ BG = "#f3f5f9"
 INK = "#18243b"
 MUTED = "#62718a"
 BLUE = "#245ce0"
-NAVY = "#13223e"
+
+def window_size(window, width, height, minimum_width, minimum_height):
+    window.geometry(f"{pixels(window, width)}x{pixels(window, height)}")
+    window.minsize(pixels(window, minimum_width), pixels(window, minimum_height))
+
+
+def wrapped_label(parent, text=None, variable=None, **kwargs):
+    label = ttk.Label(parent, text=text, textvariable=variable, **kwargs)
+    parent.bind("<Configure>", lambda event: label.configure(wraplength=max(120, event.width - 8)), add="+")
+    return label
+
+
+def info_box(parent, variable, *, height=2):
+    """Bound long paths/errors to a small scrollable, selectable details area."""
+    frame = ttk.Frame(parent)
+    frame.pack(fill="x", pady=4)
+    text = tk.Text(frame, height=height, width=1, wrap="word", font=("Segoe UI", 9),
+                   background="#edf1f6", foreground=MUTED, relief="flat", borderwidth=0,
+                   padx=5, pady=3, state="disabled")
+    scroll = ttk.Scrollbar(frame, orient="vertical", command=text.yview)
+    text.configure(yscrollcommand=scroll.set)
+    scroll.pack(side="right", fill="y")
+    text.pack(side="left", fill="both", expand=True)
+    def update(*_):
+        text.configure(state="normal")
+        text.delete("1.0", "end")
+        text.insert("1.0", variable.get())
+        text.configure(state="disabled")
+    variable.trace_add("write", update)
+    update()
+    return text
 
 
 class SelectionDialog(tk.Toplevel):
     def __init__(self, parent, title, explanation, rows, headers, on_accept, button="Continue"):
         super().__init__(parent)
         self.title(title)
-        self.geometry("1020x570")
-        self.minsize(750, 450)
+        window_size(self, 680, 430, 560, 360)
         self.configure(bg=BG)
         self.transient(parent)
         self.grab_set()
         self.rows = rows
         self.selected = set(range(len(rows)))
         self.on_accept = on_accept
-        ttk.Label(self, text=title, style="Title.TLabel").pack(anchor="w", padx=24, pady=(22, 8))
-        ttk.Label(self, text=explanation, wraplength=950).pack(anchor="w", padx=24, pady=(0, 14))
+        ttk.Label(self, text=title, style="Section.TLabel").pack(anchor="w", padx=10, pady=(8, 4))
+        wrapped_label(self, text=explanation).pack(fill="x", padx=10, pady=(0, 6))
         frame = ttk.Frame(self)
-        frame.pack(fill="both", expand=True, padx=24)
+        frame.pack(fill="both", expand=True, padx=10)
         self.tree = ttk.Treeview(frame, columns=["use", *headers], show="headings", selectmode="browse")
         self.tree.heading("use", text="Use")
-        self.tree.column("use", width=48, stretch=False)
+        self.tree.column("use", width=pixels(self, 36), stretch=False)
         for header in headers:
             self.tree.heading(header, text=header)
-            self.tree.column(header, width=250, minwidth=160)
+            self.tree.column(header, width=pixels(self, 180), minwidth=pixels(self, 70))
         for index, row in enumerate(rows):
             self.tree.insert("", "end", iid=str(index), values=("✓", *row))
         scroll = ttk.Scrollbar(frame, orient="vertical", command=self.tree.yview)
-        self.tree.configure(yscrollcommand=scroll.set)
-        self.tree.pack(side="left", fill="both", expand=True)
-        scroll.pack(side="right", fill="y")
+        horizontal = ttk.Scrollbar(frame, orient="horizontal", command=self.tree.xview)
+        self.tree.configure(yscrollcommand=scroll.set, xscrollcommand=horizontal.set)
+        self.tree.grid(row=0, column=0, sticky="nsew")
+        scroll.grid(row=0, column=1, sticky="ns")
+        horizontal.grid(row=1, column=0, sticky="ew")
+        frame.rowconfigure(0, weight=1)
+        frame.columnconfigure(0, weight=1)
         self.tree.bind("<ButtonRelease-1>", self.toggle)
         self.tree.bind("<space>", self.toggle)
-        self.detail = tk.Text(self, height=4, wrap="word", font=("Segoe UI", 10), relief="flat", bg="white", fg=INK)
-        self.detail.pack(fill="x", padx=24, pady=10)
+        self.detail = tk.Text(self, height=3, wrap="word", font=("Segoe UI", 9), relief="flat", bg="white", fg=INK)
+        self.detail.pack(fill="x", padx=10, pady=6)
         self.detail.insert("1.0", "Click a row to include or exclude it and see its full details.")
         self.detail.configure(state="disabled")
         controls = ttk.Frame(self)
-        controls.pack(fill="x", padx=24, pady=(0, 20))
-        ttk.Button(controls, text="Select all", command=lambda: self.set_all(True)).pack(side="left")
-        ttk.Button(controls, text="Select none", command=lambda: self.set_all(False)).pack(side="left", padx=8)
-        ttk.Button(controls, text=button, style="Primary.TButton", command=self.accept).pack(side="right")
-        ttk.Button(controls, text="Cancel", command=self.destroy).pack(side="right", padx=8)
+        controls.pack(fill="x", padx=10, pady=(0, 8))
+        icon_button(controls, "Select all", lambda: self.set_all(True), name="select-all").pack(side="left")
+        icon_button(controls, "Select none", lambda: self.set_all(False), name="select-none").pack(side="left", padx=3)
+        icon_button(controls, button, self.accept, primary=True).pack(side="right")
+        icon_button(controls, "Cancel", self.destroy, name="close").pack(side="right", padx=3)
 
     def toggle(self, event):
         item = self.tree.identify_row(event.y) if event.keysym != "space" else self.tree.focus()
@@ -93,8 +127,7 @@ class RelocationDialog(tk.Toplevel):
     def __init__(self, parent, plan, on_accept):
         super().__init__(parent)
         self.title("Review destination")
-        self.geometry("790x690")
-        self.minsize(720, 660)
+        window_size(self, 600, 460, 500, 380)
         self.configure(bg=BG)
         self.transient(parent)
         self.grab_set()
@@ -104,7 +137,7 @@ class RelocationDialog(tk.Toplevel):
         self.confirm_name = tk.StringVar()
         # Keep the actions visible even with long file names or large display text.
         controls = ttk.Frame(self)
-        controls.pack(side="bottom", fill="x", padx=24, pady=18)
+        controls.pack(side="bottom", fill="x", padx=10, pady=8)
         area = ttk.Frame(self)
         area.pack(fill="both", expand=True)
         canvas = tk.Canvas(area, bg=BG, highlightthickness=0)
@@ -145,9 +178,9 @@ class RelocationDialog(tk.Toplevel):
         if plan["protected_mode"]:
             note += " Protected mode: close apps and background processes first. Locked, changing or unsupported files stop the move. TEMP/TMP paths keep working through the folder link."
         ttk.Label(body, text=note, wraplength=730, style="Subtitle.TLabel").pack(anchor="w", padx=24, pady=6)
-        self.continue_button = ttk.Button(controls, text="Review registry references…", style="Primary.TButton", command=self.accept)
+        self.continue_button = icon_button(controls, "Review registry references…", self.accept, name="registry", primary=True)
         self.continue_button.pack(side="right")
-        ttk.Button(controls, text="Cancel", command=self.destroy).pack(side="right", padx=8)
+        icon_button(controls, "Cancel", self.destroy, name="close").pack(side="right", padx=3)
         self.mode.trace_add("write", lambda *_: self.refresh())
         self.confirm_name.trace_add("write", lambda *_: self.refresh())
         self.refresh()
@@ -181,9 +214,8 @@ class App(tk.Tk):
     def __init__(self, profile: Path, store: Store, lock, *, demo: bool = False):
         super().__init__()
         self.profile, self.store, self.lock, self.demo = profile, store, lock, demo
-        self.title("APCleaner · App data, under control" + (" · DEMO" if demo else ""))
-        self.geometry("1190x790")
-        self.minsize(1000, 680)
+        self.title("APCleaner" + (" · Demo" if demo else ""))
+        window_size(self, 720, 500, 640, 440)
         self.configure(bg=BG)
         self.events = queue.Queue()
         self.busy = False
@@ -196,121 +228,114 @@ class App(tk.Tk):
         if demo:
             (profile / "Relocated").mkdir(exist_ok=True)
         self.action_buttons = []
-        self.current_page = "Overview"
+        self.current_page = "App folders"
         self._style()
         self._layout()
         self.manager = Manager(roots_for(profile), store, self.progress)
         self.protocol("WM_DELETE_WINDOW", self.close)
         self._poll_id = self.after(80, self.poll)
         self.refresh_history()
-        self.show_page("Overview")
+        self.show_page("App folders")
 
     def _style(self):
         style = ttk.Style(self)
         style.theme_use("clam")
-        style.configure(".", font=("Segoe UI", 10), background=BG, foreground=INK)
+        style.configure(".", font=("Segoe UI", 9), background=BG, foreground=INK)
         style.configure("TFrame", background=BG)
         style.configure("TLabel", background=BG, foreground=INK)
-        style.configure("Title.TLabel", font=("Segoe UI Semibold", 24))
+        style.configure("Title.TLabel", font=("Segoe UI Semibold", 13))
         style.configure("Subtitle.TLabel", foreground=MUTED)
-        style.configure("Section.TLabel", font=("Segoe UI Semibold", 14))
-        style.configure("TButton", padding=(14, 9), background="white", borderwidth=0)
+        style.configure("Section.TLabel", font=("Segoe UI Semibold", 10))
+        style.configure("TButton", padding=(pixels(self, 6), pixels(self, 5)), background="white", borderwidth=1)
         style.map("TButton", background=[("active", "#e5ebf7"), ("disabled", "#e9edf3")])
         style.configure("Primary.TButton", background=BLUE, foreground="white")
         style.map("Primary.TButton", background=[("active", "#194bc1"), ("disabled", "#93a6ce")])
-        style.configure("Treeview", background="white", fieldbackground="white", rowheight=36, borderwidth=0)
-        style.configure("Treeview.Heading", background="#e8edf6", font=("Segoe UI Semibold", 10), padding=10)
+        style.configure("Treeview", background="white", fieldbackground="white", rowheight=pixels(self, 23), borderwidth=1)
+        style.configure("Treeview.Heading", background="#e8edf6", font=("Segoe UI Semibold", 9), padding=(4, 4))
         style.map("Treeview", background=[("selected", "#dce7ff")], foreground=[("selected", INK)])
-        style.configure("TEntry", padding=8)
+        style.configure("TEntry", padding=(4, 3))
+        style.configure("TNotebook", tabmargins=0, borderwidth=0)
+        style.configure("TNotebook.Tab", padding=(pixels(self, 10), pixels(self, 5)))
+        style.map("TNotebook.Tab", background=[("selected", "white")], foreground=[("selected", BLUE)])
 
-    def button(self, parent, text, command, *, primary=False, side="left"):
-        button = ttk.Button(parent, text=text, command=command,
-                            style="Primary.TButton" if primary else "TButton")
-        button.pack(side=side, padx=(0, 8))
+    def button(self, parent, text, command, *, primary=False, side="left", name="check", tip=None):
+        button = icon_button(parent, text, command, primary=primary, name=name, tip=tip)
+        button.pack(side=side, padx=(0, 3))
         self.action_buttons.append(button)
         return button
 
     def _layout(self):
-        sidebar = tk.Frame(self, bg=NAVY, width=205)
-        sidebar.pack(side="left", fill="y")
-        sidebar.pack_propagate(False)
-        tk.Label(sidebar, text="APCleaner", fg="white", bg=NAVY,
-                 font=("Segoe UI Semibold", 23)).pack(anchor="w", padx=22, pady=(30, 2))
-        tk.Label(sidebar, text="MAKE ROOM FOR MORE", fg="#9db2d5", bg=NAVY,
-                 font=("Segoe UI", 8)).pack(anchor="w", padx=24, pady=(0, 32))
-        self.nav = {}
-        for name, caption in [("Overview", "01   Overview"), ("Clean up", "02   Clean up"),
-                              ("App folders", "03   App folders"), ("Recovery", "04   Recovery")]:
-            button = tk.Button(sidebar, text=caption, anchor="w", relief="flat", bd=0,
-                               bg=NAVY, fg="#c9d6ed", activebackground="#23395d",
-                               activeforeground="white", padx=22, pady=14,
-                               command=lambda page=name: self.show_page(page))
-            button.pack(fill="x", padx=10, pady=3)
-            self.nav[name] = button
-        tk.Label(sidebar, text=f"LOCAL. PRIVATE.\nIN YOUR CONTROL.\n\nv{__version__} · Windows", justify="left",
-                 bg=NAVY, fg="#90a6c9", font=("Segoe UI", 8)).pack(side="bottom", anchor="w", padx=22, pady=26)
-        right = ttk.Frame(self)
-        right.pack(side="left", fill="both", expand=True, padx=30, pady=24)
-        top = ttk.Frame(right)
-        top.pack(fill="x", pady=(0, 20))
-        self.mode_label = ttk.Label(top, text="ADMINISTRATOR MODE" if windows.is_admin() else "STANDARD MODE", style="Subtitle.TLabel")
-        self.mode_label.pack(side="left")
-        if self.demo:
-            ttk.Label(top, text="DEMO · sample folders only", foreground=BLUE).pack(side="left", padx=16)
-        self.button(top, "Administrator mode", self.admin, side="right")
+        outer = ttk.Frame(self, padding=6)
+        outer.pack(fill="both", expand=True)
+        outer.columnconfigure(0, weight=1)
+        outer.rowconfigure(1, weight=1)
+        top = ttk.Frame(outer)
+        top.grid(row=0, column=0, sticky="ew", pady=(0, 4))
+        self.mode_label = ttk.Label(top, text="Administrator" if windows.is_admin() else "Standard user", style="Subtitle.TLabel")
+        self.mode_label.pack(side="left", padx=4)
+        ttk.Label(top, text=f" · v{__version__}" + (" · Sample data" if self.demo else " · AppData only"),
+                  style="Subtitle.TLabel").pack(side="left")
+        self.button(top, "Administrator mode", self.admin, side="right", name="shield",
+                    tip="Administrator mode: restart with Windows administrator access")
+        self.notebook = ttk.Notebook(outer)
+        self.notebook.grid(row=1, column=0, sticky="nsew")
         self.pages = {}
-        self.body = ttk.Frame(right)
-        self.body.pack(fill="both", expand=True)
-        for name in self.nav:
-            page = ttk.Frame(self.body)
+        for name, caption in [("App folders", "Folders"), ("Clean up", "Clean up"),
+                              ("Recovery", "Recovery"), ("Overview", "Summary")]:
+            page = ttk.Frame(self.notebook, padding=6)
             self.pages[name] = page
+            self.notebook.add(page, text=caption)
+        self.notebook.bind("<<NotebookTabChanged>>", self.page_changed)
+        self.notebook.enable_traversal()
         self._overview(self.pages["Overview"])
         self._cleanup(self.pages["Clean up"])
         self._folders(self.pages["App folders"])
         self._recovery(self.pages["Recovery"])
-        footer = ttk.Frame(right)
-        footer.pack(fill="x", pady=(18, 0))
-        self.progressbar = ttk.Progressbar(footer, mode="indeterminate", length=130)
-        self.progressbar.pack(side="right")
-        self.cancel_button = ttk.Button(footer, text="Cancel scan", command=self.cancel.set, state="disabled")
-        self.cancel_button.pack(side="right", padx=8)
-        ttk.Label(footer, textvariable=self.status, wraplength=580, style="Subtitle.TLabel").pack(side="left", fill="x")
+        footer = ttk.Frame(outer)
+        footer.grid(row=2, column=0, sticky="ew", pady=(4, 0))
+        footer.columnconfigure(0, weight=1)
+        self.status_label = ttk.Label(footer, textvariable=self.status, style="Subtitle.TLabel", width=1, anchor="w")
+        self.status_label.grid(row=0, column=0, sticky="ew", padx=4)
+        self.status_label.tooltip = Tooltip(self.status_label, "")
+        self.status.trace_add("write", lambda *_: setattr(self.status_label.tooltip, "text", self.status.get()))
+        self.status_label.tooltip.text = self.status.get()
+        self.progressbar = ttk.Progressbar(footer, mode="indeterminate", length=pixels(self, 75))
+        self.progressbar.grid(row=0, column=1, padx=4)
+        self.cancel_button = icon_button(footer, "Cancel scan", self.cancel.set, name="close", state="disabled")
+        self.cancel_button.grid(row=0, column=2)
 
     def title_block(self, parent, title, subtitle):
-        ttk.Label(parent, text=title, style="Title.TLabel").pack(anchor="w", pady=(2, 8))
-        ttk.Label(parent, text=subtitle, style="Subtitle.TLabel", wraplength=870).pack(anchor="w", pady=(0, 24))
+        # The tab already names the page; reserve its height for useful rows.
+        wrapped_label(parent, text=subtitle, style="Subtitle.TLabel").pack(fill="x", pady=(0, 5))
 
     def _overview(self, page):
-        self.title_block(page, "A little clarity. A lot more space.",
-                         "See what your apps store, clear old caches, and give growing folders a new home.")
+        self.title_block(page, "Summary", "AppData usage for this user. Scan to refresh sizes.")
         cards = ttk.Frame(page)
-        cards.pack(fill="x", pady=(0, 25))
+        cards.pack(fill="x", pady=(0, 10))
         self.metrics = {}
-        for column, (key, label) in enumerate([("total", "APP DATA FOUND"), ("clean", "CLEANUP TO REVIEW"), ("recovery", "IN RECOVERY")]):
-            card = tk.Frame(cards, bg="white", padx=20, pady=22)
-            card.grid(row=0, column=column, sticky="nsew", padx=(0, 12 if column < 2 else 0))
-            cards.columnconfigure(column, weight=1)
+        for column, (key, label) in enumerate([("total", "App data"), ("clean", "Cleanup to review"), ("recovery", "In recovery")]):
+            card = tk.Frame(cards, bg="white", padx=10, pady=8)
+            card.grid(row=0, column=column, sticky="nsew", padx=(0, 4 if column < 2 else 0))
+            cards.columnconfigure(column, weight=1, uniform="metrics")
             tk.Label(card, text=label, bg="white", fg=MUTED, font=("Segoe UI", 9)).pack(anchor="w")
             value = tk.StringVar(value="—" if key != "recovery" else "0 B")
             self.metrics[key] = value
-            tk.Label(card, textvariable=value, bg="white", fg=INK, font=("Segoe UI Semibold", 28)).pack(anchor="w", pady=(10, 0))
-        ttk.Label(page, text="Start with a look around", style="Section.TLabel").pack(anchor="w", pady=(0, 8))
-        ttk.Label(page, text="A scan measures Local, Roaming and LocalLow app data. It does not change any files.",
-                  wraplength=850).pack(anchor="w", pady=(0, 14))
+            tk.Label(card, textvariable=value, bg="white", fg=INK, font=("Segoe UI Semibold", 18)).pack(anchor="w", pady=(3, 0))
         bar = ttk.Frame(page)
-        bar.pack(fill="x")
-        self.button(bar, "Scan my app data", self.start_scan, primary=True)
-        for number, title, detail in [
-            ("1", "Review before you clean", "Only recognized caches and temporary files at least 7 days old are suggested. Nothing is changed automatically."),
-            ("2", "Move growing app folders", "Your relocation folder is G:\\AppData. Files are verified, a link preserves the old path, and the original data is removed."),
-            ("3", "Stay in control", "Cleanups can be restored from Recovery until you free their space permanently. Registry edits keep their original values.")]:
+        bar.pack(fill="x", pady=(0, 10))
+        self.button(bar, "Scan my app data", self.start_scan, primary=True, name="scan")
+        ttk.Label(bar, text="Scan Local, Roaming and LocalLow. No files are changed.", style="Subtitle.TLabel").pack(side="left", padx=6)
+        for name, title, detail in [
+            ("cleanup", "Review cleanup", "Old caches and temporary files go to Recovery first."),
+            ("move", "Relocate app folders", "Copies are verified before the original data is removed."),
+            ("recovery", "Manage recovery", "Restore files, free remaining space, or clear completed history.")]:
             row = ttk.Frame(page)
-            row.pack(fill="x", pady=(23, 0))
-            ttk.Label(row, text=number, foreground=BLUE, font=("Segoe UI Semibold", 17)).pack(side="left", anchor="n", padx=(0, 18))
+            row.pack(fill="x", pady=7)
+            ttk.Label(row, image=icon(row, name, "blue")).pack(side="left", padx=(2, 8), anchor="n")
             content = ttk.Frame(row)
             content.pack(side="left", fill="x", expand=True)
-            ttk.Label(content, text=title, font=("Segoe UI Semibold", 11)).pack(anchor="w")
-            ttk.Label(content, text=detail, style="Subtitle.TLabel", wraplength=775).pack(anchor="w", pady=(4, 0))
+            ttk.Label(content, text=title, style="Section.TLabel").pack(anchor="w")
+            wrapped_label(content, text=detail, style="Subtitle.TLabel").pack(fill="x", pady=(2, 0))
 
     def table(self, parent, columns):
         frame = ttk.Frame(parent)
@@ -318,7 +343,7 @@ class App(tk.Tk):
         tree = ttk.Treeview(frame, columns=[key for key, _, _ in columns], show="headings", selectmode="browse")
         for key, title, width in columns:
             tree.heading(key, text=title)
-            tree.column(key, width=width, minwidth=65, stretch=True)
+            tree.column(key, width=pixels(self, width), minwidth=pixels(self, 45), stretch=True)
         scroll = ttk.Scrollbar(frame, orient="vertical", command=tree.yview)
         horizontal = ttk.Scrollbar(frame, orient="horizontal", command=tree.xview)
         tree.configure(yscrollcommand=scroll.set, xscrollcommand=horizontal.set)
@@ -330,74 +355,78 @@ class App(tk.Tk):
         return tree
 
     def _cleanup(self, page):
-        self.title_block(page, "Less clutter. More breathing room.",
-                         "Review suggested files first. Close the affected apps before cleaning. Offline caches may need to download again.")
+        self.title_block(page, "Clean up", "Review old caches and temporary files. Close affected apps before cleaning.")
         toolbar = ttk.Frame(page)
-        toolbar.pack(fill="x", pady=(0, 16))
-        self.button(toolbar, "Review cleanup…", self.review_cleanup, primary=True)
-        self.button(toolbar, "Scan again", self.start_scan)
+        toolbar.pack(fill="x", pady=(0, 5))
+        self.button(toolbar, "Review cleanup…", self.review_cleanup, primary=True, name="cleanup")
+        self.button(toolbar, "Scan again", self.start_scan, name="scan")
         self.cleanup_note = tk.StringVar(value="Scan your app data to find cleanup candidates.")
-        ttk.Label(page, textvariable=self.cleanup_note, style="Subtitle.TLabel").pack(anchor="w", pady=(0, 12))
-        self.clean_tree = self.table(page, [("app", "App / location", 180), ("count", "Old files", 90), ("size", "Size", 95), ("reason", "What was found", 360)])
-        ttk.Label(page, text="Cleanup moves files to Recovery on the same drive. Use Free space there to permanently delete them and reclaim disk space.",
-                  wraplength=850, style="Subtitle.TLabel").pack(anchor="w", pady=(18, 0))
+        wrapped_label(page, variable=self.cleanup_note, style="Subtitle.TLabel").pack(fill="x", pady=(0, 5))
+        wrapped_label(page, text="Space is released using Free space in Recovery after cleanup.",
+                      style="Subtitle.TLabel").pack(side="bottom", fill="x", pady=(5, 0))
+        self.clean_tree = self.table(page, [("app", "App / location", 170), ("count", "Files", 55), ("size", "Size", 65), ("reason", "Details", 280)])
 
     def _folders(self, page):
-        self.title_block(page, "Give your apps room to grow.",
-                         "Largest folders appear first. Linked folders are recognized without scanning or changing their destination.")
+        self.title_block(page, "App folders", "Scan to list AppData folders. Largest first; linked folders are not scanned.")
         toolbar = ttk.Frame(page)
-        toolbar.pack(fill="x", pady=(0, 12))
-        ttk.Label(toolbar, text="Find an app").pack(side="left", padx=(0, 10))
-        ttk.Entry(toolbar, textvariable=self.filter, width=26).pack(side="left")
+        toolbar.pack(fill="x", pady=(0, 5))
+        self.button(toolbar, "Scan app data", self.start_scan, primary=True, name="scan")
+        ttk.Label(toolbar, text="Find").pack(side="left", padx=(5, 5))
+        ttk.Entry(toolbar, textvariable=self.filter, width=22).pack(side="left", fill="x", expand=True)
         self.filter.trace_add("write", lambda *_: self.refresh_folders())
-        self.button(toolbar, "Scan again", self.start_scan, side="right")
-        ttk.Checkbutton(page, text="Protected relocation · Temp and D3DSCache · requires Administrator mode",
-                        variable=self.protected_mode).pack(anchor="w", pady=(0, 10))
-        self.folder_tree = self.table(page, [("name", "App folder", 230), ("area", "Location", 100), ("size", "Size", 100), ("state", "Status", 240)])
+        protected = ttk.Checkbutton(toolbar, text="Protected mode", variable=self.protected_mode)
+        protected.pack(side="right", padx=(8, 0))
+        protected.tooltip = Tooltip(protected, "Allow guarded relocation of Local/Temp and Local/D3DSCache. Requires Administrator mode.")
+        bottom = ttk.Frame(page)
+        bottom.pack(side="bottom", fill="x")
+        self.folder_tree = self.table(page, [("name", "App folder", 230), ("area", "Location", 75), ("size", "Size", 65), ("state", "Status", 220)])
         self.folder_tree.bind("<<TreeviewSelect>>", self.folder_detail)
         self.folder_info = tk.StringVar(value="Choose an app folder to see its full path.")
-        ttk.Label(page, textvariable=self.folder_info, wraplength=870, style="Subtitle.TLabel").pack(anchor="w", pady=12)
-        destination_row = ttk.Frame(page)
-        destination_row.pack(fill="x", pady=(0, 12))
-        ttk.Label(destination_row, text="Move to").pack(side="left", padx=(0, 10))
-        ttk.Entry(destination_row, textvariable=self.destination).pack(side="left", fill="x", expand=True, padx=(0, 10))
-        self.button(destination_row, "Browse…", self.browse_destination)
-        actions = ttk.Frame(page)
+        self.folder_details = info_box(bottom, self.folder_info, height=2)
+        destination_row = ttk.Frame(bottom)
+        destination_row.pack(fill="x", pady=(0, 4))
+        ttk.Label(destination_row, text="Move to").pack(side="left", padx=(0, 6))
+        ttk.Entry(destination_row, textvariable=self.destination).pack(side="left", fill="x", expand=True, padx=(0, 4))
+        self.button(destination_row, "Browse for destination…", self.browse_destination, name="open")
+        actions = ttk.Frame(bottom)
         actions.pack(fill="x")
-        self.button(actions, "Relocate…", self.relocate, primary=True)
-        self.button(actions, "Registry references…", self.existing_registry)
-        self.button(actions, "Open folder", self.open_folder)
-        self.button(actions, "Remove app data…", self.remove_folder)
+        self.button(actions, "Relocate selected folder…", self.relocate, primary=True, name="move")
+        self.button(actions, "Review registry references…", self.existing_registry, name="registry")
+        self.button(actions, "Open selected folder", self.open_folder, name="open")
+        self.button(actions, "Remove selected app data…", self.remove_folder, name="trash")
 
     def _recovery(self, page):
-        self.title_block(page, "Your changes, with a paper trail.",
-                         "Restore a cleanup, undo registry edits, or permanently free cleanup space. Successful relocations keep no original backup.")
-        self.history_tree = self.table(page, [("date", "When", 145), ("action", "Action", 115), ("app", "Item", 190), ("size", "To free", 90), ("status", "Status", 180)])
+        self.title_block(page, "Recovery", "Pending recovery data and completed history. Select a row for details.")
+        bottom = ttk.Frame(page)
+        bottom.pack(side="bottom", fill="x")
+        self.history_tree = self.table(page, [("date", "When", 125), ("action", "Action", 90), ("app", "Item", 140), ("size", "To free", 65), ("status", "Status", 210)])
         self.history_tree.configure(selectmode="extended")
         self.history_tree.bind("<Control-a>", lambda _: self.history_tree.selection_set(self.history_tree.get_children()))
         self.history_tree.bind("<<TreeviewSelect>>", self.history_detail)
         self.history_info = tk.StringVar(value="Select a change to inspect its paths and status.")
-        ttk.Label(page, textvariable=self.history_info, wraplength=865, style="Subtitle.TLabel").pack(anchor="w", pady=12)
-        actions = ttk.Frame(page)
+        self.history_details = info_box(bottom, self.history_info, height=3)
+        actions = ttk.Frame(bottom)
         actions.pack(fill="x")
-        self.button(actions, "Restore selected", self.restore)
-        self.button(actions, "Undo registry edits", self.undo_registry)
-        self.button(actions, "Free selected space…", self.discard)
-        self.button(actions, "Open recovery", self.open_backup)
-        self.button(actions, "Export history…", self.export_history)
-        retry = ttk.Frame(page)
-        retry.pack(fill="x", pady=(8, 0))
-        self.button(retry, "Retry copy…", self.retry_copy)
-        self.button(retry, "Open destination", self.open_destination)
-        self.button(retry, "Clear completed history…", self.clear_history)
+        self.button(actions, "Free selected recovery space…", self.discard, primary=True, name="trash")
+        self.button(actions, "Restore selected cleanup", self.restore, name="undo")
+        self.button(actions, "Retry selected copy…", self.retry_copy, name="retry")
+        self.button(actions, "Undo saved registry edits", self.undo_registry, name="registry")
+        ttk.Separator(actions, orient="vertical").pack(side="left", fill="y", padx=(3, 6))
+        self.button(actions, "Open recovery folder", self.open_backup, name="recovery")
+        self.button(actions, "Open destination folder", self.open_destination, name="open")
+        self.button(actions, "Export history…", self.export_history, name="export")
+        self.button(actions, "Clear completed history…", self.clear_history, name="history-clear")
 
     def show_page(self, name):
-        for page in self.pages.values():
-            page.pack_forget()
-        self.pages[name].pack(fill="both", expand=True)
-        for page, button in self.nav.items():
-            button.configure(bg="#28446f" if page == name else NAVY, fg="white" if page == name else "#c9d6ed")
+        self.notebook.select(self.pages[name])
         self.current_page = name
+
+    def page_changed(self, _=None):
+        selected = self.notebook.select()
+        for name, page in self.pages.items():
+            if str(page) == selected:
+                self.current_page = name
+                break
 
     def progress(self, message):
         # A latest-value mailbox avoids flooding Tk during large scans.
@@ -631,21 +660,21 @@ class App(tk.Tk):
             return
         dialog = tk.Toplevel(self)
         dialog.title("Remove app data")
-        dialog.geometry("620x340")
+        window_size(dialog, 500, 340, 460, 330)
         dialog.configure(bg=BG)
         dialog.transient(self)
         dialog.grab_set()
-        ttk.Label(dialog, text=f"Remove {folder.path.name} data?", style="Section.TLabel").pack(anchor="w", padx=24, pady=(24, 12))
-        ttk.Label(dialog, text="This may remove settings, sign-ins, saved projects and offline files. Folder size does not tell us whether an app is uninstalled. Uninstall the app first, or confirm you intend to reset it. Close all its processes.\n\nThe folder will go to Recovery until you permanently free its space.", wraplength=570).pack(anchor="w", padx=24)
-        ttk.Label(dialog, text=f"Type {folder.path.name} to confirm:").pack(anchor="w", padx=24, pady=(16, 6))
+        ttk.Label(dialog, text=f"Remove {folder.path.name} data?", style="Section.TLabel").pack(anchor="w", padx=12, pady=(12, 8))
+        wrapped_label(dialog, text="This may remove settings, sign-ins, saved projects and offline files. Folder size does not tell us whether an app is uninstalled. Uninstall the app first, or confirm you intend to reset it. Close all its processes.\n\nThe folder will go to Recovery until you permanently free its space.").pack(fill="x", padx=12)
+        ttk.Label(dialog, text=f"Type {folder.path.name} to confirm:").pack(anchor="w", padx=12, pady=(10, 5))
         value = tk.StringVar()
-        ttk.Entry(dialog, textvariable=value).pack(fill="x", padx=24)
+        ttk.Entry(dialog, textvariable=value).pack(fill="x", padx=12)
         def accept():
             if value.get() != folder.path.name:
                 return
             dialog.destroy()
             self.work(lambda: self.manager.quarantine(folder.path), lambda _: self.action_done("The folder is in Recovery. Scan again to refresh your folder list."))
-        ttk.Button(dialog, text="Move to Recovery", command=accept).pack(anchor="e", padx=24, pady=16)
+        icon_button(dialog, "Move to Recovery", accept, name="recovery").pack(anchor="e", padx=12, pady=10)
 
     def refresh_history(self):
         if not hasattr(self, "history_tree"):

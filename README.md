@@ -2,6 +2,8 @@
 
 A local Windows desktop utility for understanding app-data usage, reviewing old caches, relocating app folders, and updating registry path references. Python 3.12+, Tkinter, and built-in Windows tools; no runtime packages or network services.
 
+The compact utility opens on the **Folders** tab at 720 × 500 logical pixels and can shrink to 640 × 440. **Clean up**, **Recovery** and **Summary** are separate tabs. All action buttons show SVG-derived icons only: hover over a button or focus it with Tab to read its tooltip, then use Enter/Space to activate it. Tooltips retain the full action names used in this guide. Long paths and history details can be selected, copied and scrolled without pushing the toolbars out of the window. Fonts, row heights and icon sizes account for Windows display scaling.
+
 ## Start
 
 Double-click **dist\APCleaner.exe** for the portable build. Python is not needed on that machine. The executable is not code-signed.
@@ -95,5 +97,7 @@ python -m PyInstaller --noconfirm --clean --onedir --windowed --name APCleaner-F
 ```
 
 The source is split into `core.py` (validation, scan, journal, transactions), `windows.py` (Windows integration), `registry.py` (preview and reversible updates), and `ui.py` (background work and desktop UI). The CPython Windows `_winapi.CreateJunction` helper is used and verified by integration tests. Validate again when changing Python versions.
+
+Original SVG button artwork is in `assets/icons.svg`. Tk 8.6 does not display SVG directly, so `tools/build_icons.py` renders it into the embedded `apcleaner/icon_data.py` image set at multiple sizes and colors. No SVG renderer is required by the shipped application. To regenerate after changing artwork, install the optional build dependency with `python -m pip install --target build/icon-tools resvg-py==0.6.0`, then run `python tools/build_icons.py`. Ordinary executable builds use the checked-in generated images automatically.
 
 Windows behavior references: [Robocopy copy flags and return codes](https://learn.microsoft.com/en-us/windows-server/administration/windows-commands/robocopy), [reparse point operations](https://learn.microsoft.com/en-us/windows/win32/fileio/reparse-point-operations), [Restart Manager file users](https://learn.microsoft.com/en-us/windows/win32/api/restartmanager/nf-restartmanager-rmgetlist), [loaded module enumeration](https://learn.microsoft.com/en-us/windows/win32/api/psapi/nf-psapi-enumprocessmodulesex).
