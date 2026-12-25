@@ -4,12 +4,43 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from apcleaner.core import Store
+from apcleaner.core import Store, Manager, Root
 from apcleaner.windows import InstanceLock
 
 
 @unittest.skipUnless(os.name == "nt", "Windows Tk smoke test")
 class UITests(unittest.TestCase):
+    def test_destination_dialog_requires_conflict_choice_and_typed_confirmation(self):
+        import tkinter as tk
+        from apcleaner.ui import RelocationDialog
+        with tempfile.TemporaryDirectory(prefix="APCleaner-dialog-test-") as directory:
+            base = Path(directory)
+            local = base / "profile" / "AppData" / "Local"
+            source = local / "ExampleApp"
+            source.mkdir(parents=True)
+            (source / "settings").write_text("source")
+            target = base / "Moved" / "Local" / "ExampleApp"
+            target.mkdir(parents=True)
+            (target / "settings").write_text("target")
+            manager = Manager([Root("Local", local)], Store(local / "APCleaner"))
+            plan = manager.relocation_preview(source, base / "Moved")
+            parent = tk.Tk()
+            parent.withdraw()
+            accepted = []
+            try:
+                dialog = RelocationDialog(parent, plan, accepted.append)
+                self.assertEqual(str(dialog.continue_button.cget("state")), "disabled")
+                dialog.mode.set("overwrite")
+                dialog.accept()
+                self.assertFalse(accepted)
+                dialog.confirm_name.set("ExampleApp")
+                self.assertEqual(str(dialog.continue_button.cget("state")), "normal")
+                dialog.accept()
+                self.assertEqual(accepted, ["overwrite"])
+                self.assertEqual((target / "settings").read_text(), "target")
+            finally:
+                parent.destroy()
+
     def test_pages_and_demo_destination(self):
         from apcleaner.ui import App, SelectionDialog
         with tempfile.TemporaryDirectory(prefix="APCleaner-ui-test-") as directory:

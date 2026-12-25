@@ -27,6 +27,8 @@ PROTECTED = {"microsoft", "windows", "packages", "programs", "apcleaner", "temp"
              "application data", "connecteddevicesplatform", "comms", "credentials",
              "crypto", "d3dscache", "fonts", "intel", "nvidia", "nvidia corporation",
              "package cache", "publishers", "virtualstore", "microsoft shared"}
+# A narrow allowlist; administrator mode is not a blanket protection override.
+PROTECTED_MOVABLE = {("Local", "temp"), ("Local", "d3dscache")}
 CACHE_NAMES = {"cache", "code cache", "gpucache", "dawncache", "shadercache",
                "grshadercache", "graphitedawncache", "cache2"}
 KNOWN_APPS = {"google", "bravesoftware", "mozilla", "discord", "discordcanary",
@@ -88,12 +90,23 @@ class Root:
     writable: bool = True
 
 
-def roots_for(profile: Path, shared: bool = False) -> list[Root]:
+def excluded_location(path: Path) -> bool:
+    """ProgramData is outside the product's scope, including relocation targets."""
+    path = absolute(path)
+    program_data = absolute(Path(os.environ.get("ProgramData", "C:/ProgramData")))
+    return within(path, program_data) or any(part.casefold() == "programdata" for part in path.parts)
+
+
+def appdata_root(root: Root) -> bool:
+    return (root.name in {"Local", "Roaming", "LocalLow"}
+            and root.path.name == root.name and root.path.parent.name.casefold() == "appdata"
+            and not excluded_location(root.path))
+
+
+def roots_for(profile: Path) -> list[Root]:
     roots = [Root(name, absolute(profile / "AppData" / name))
              for name in ("Local", "Roaming", "LocalLow")]
-    if shared:
-        roots.append(Root("Shared · view only", absolute(Path(os.environ.get("ProgramData", "C:/ProgramData"))), False))
-    return [root for root in roots if root.path.is_dir()]
+    return [root for root in roots if appdata_root(root) and root.path.is_dir()]
 
 
 @dataclass
@@ -108,6 +121,10 @@ class Folder:
     @property
     def protected(self) -> bool:
         return not self.root.writable or self.path.name.casefold() in PROTECTED
+
+    @property
+    def protected_movable(self) -> bool:
+        return self.root.writable and (self.root.name, self.path.name.casefold()) in PROTECTED_MOVABLE
 
 
 @dataclass(frozen=True)
@@ -148,6 +165,8 @@ def scan_roots(roots: list[Root], cancel: threading.Event | None = None,
     cutoff = time.time_ns() - 7 * 86400 * 1_000_000_000
     for root in roots:
         check_cancel(cancel)
+        if not appdata_root(root):
+            continue
         try:
             plain_path(root.path)
             children = list(root.path.iterdir())
@@ -289,17 +308,21 @@ class Store:
 class Manager:
     def __init__(self, roots: list[Root], store: Store,
                  progress: Callable[[str], None] = lambda _: None):
-        self.roots, self.store, self.progress = roots, store, progress
+        self.roots = [root for root in roots if appdata_root(root)]
+        self.store, self.progress = store, progress
 
-    def validate_source(self, path: Path, *, whole: bool = False, missing: bool = False) -> Root:
+    def validate_source(self, path: Path, *, whole: bool = False, missing: bool = False,
+                        protected_mode: bool = False) -> Root:
         path = plain_path(path, missing=missing)
         for root in self.roots:
             if root.writable and path != root.path and within(path, root.path):
                 relative = path.relative_to(root.path)
                 if relative.parts[0].casefold() in {VAULT.casefold(), "apcleaner"}:
                     break
-                if whole and (len(relative.parts) != 1 or relative.parts[0].casefold() in PROTECTED):
-                    raise SafetyError("Windows-managed folders are protected. Choose an individual app folder.")
+                if whole:
+                    allowed = protected_mode and (root.name, relative.parts[0].casefold()) in PROTECTED_MOVABLE
+                    if len(relative.parts) != 1 or (relative.parts[0].casefold() in PROTECTED and not allowed):
+                        raise SafetyError("This Windows-managed folder is protected. Protected relocation supports Local/Temp and Local/D3DSCache only.")
                 return root
         raise SafetyError("This path is outside the managed, writable app-data folders.")
 
@@ -354,38 +377,136 @@ class Manager:
                 report["skipped"].append(f"{candidate.path}: {exc}")
         return report
 
-    def relocate(self, source: Path, destination_parent: Path) -> dict:
+    def relocation_preview(self, source: Path, destination_parent: Path, *, protected_mode: bool = False) -> dict:
         source = absolute(source)
-        root = self.validate_source(source, whole=True)
+        root = self.validate_source(source, whole=True, protected_mode=protected_mode)
+        if protected_mode:
+            if not windows.is_admin():
+                raise SafetyError("Enable Administrator mode before using protected relocation.")
+            windows.check_runtime_outside(source)
         if not source.is_dir():
             raise SafetyError("Choose an app folder.")
         base = plain_path(destination_parent)
         if not base.is_dir():
             raise SafetyError("Choose an existing destination folder.")
+        if excluded_location(base):
+            raise SafetyError("ProgramData is excluded. Choose an AppData relocation destination.")
         if any(within(base, item.path) or within(item.path, base) for item in self.roots):
             raise SafetyError("Choose a separate folder outside AppData, such as D:\\AppDataMoved.")
         parent = plain_path(base / root.name, missing=True)
         windows.check_local_ntfs(source)
         windows.check_local_ntfs(base)
         target = parent / source.name
-        if os.path.lexists(target):
-            raise SafetyError(f"The destination already exists. Nothing will be overwritten: {target}")
+        self._validate_destination(target)
         self.progress("Checking the original files before copying…")
-        before = manifest(source, self.progress)
+        try:
+            before = manifest(source, self.progress)
+            existing = manifest(target, self.progress) if target.exists() else None
+        except OSError as exc:
+            raise SafetyError(f"A file could not be read for verification. No move was started. Close affected apps and background processes, or restart Windows and retry. Administrator mode may help with access restrictions.\n{exc}") from exc
+        conflicts = [key for key, value in before.items()
+                     if existing is not None and key in existing and existing[key] != value]
+        return {"source": str(source), "base": str(base), "target": str(target),
+                "source_manifest": before, "target_manifest": existing,
+                "conflicts": conflicts, "protected_mode": protected_mode}
+
+    def _validate_destination(self, target: Path) -> None:
+        target = plain_path(target, missing=True)
+        if excluded_location(target):
+            raise SafetyError("ProgramData is excluded from APCleaner.")
+        if target.exists() and not target.is_dir():
+            raise SafetyError("The destination is a file. Choose a different destination folder.")
+        # Never modify data used by another known relocation, even if its junction
+        # was removed or the app-folder scan has not been run in this session.
+        for record in self.store.records:
+            if record.get("kind") == "relocation" and record.get("status") in {
+                    "relocated", "relocated · cleanup pending", "deleting", "switching", "needs attention"}:
+                live = absolute(Path(record["target"]))
+                if within(target, live) or within(live, target):
+                    raise SafetyError("This destination is used by another relocation. Choose a different folder.")
+        for root in self.roots:
+            plain_path(root.path)
+            for child in root.path.iterdir():
+                if linked(child):
+                    live = child.resolve()
+                    if within(target, live) or within(live, target):
+                        raise SafetyError(f"This destination is already used by the folder link {child}.")
+
+    @staticmethod
+    def destination_changes(plan: dict, mode: str) -> tuple[dict, set[str]]:
+        """Return the expected combined tree and exact entries approved for removal."""
+        if mode not in {"new", "merge", "overwrite", "restart"}:
+            raise SafetyError("Choose merge, replace conflicting files, or clear and restart.")
+        before, existing = plan["source_manifest"], plan["target_manifest"]
+        if existing is None:
+            return dict(before), set()
+        if mode == "new":
+            raise SafetyError("The destination already exists. Review it and choose merge, replace conflicting files, or clear and restart.")
+        conflicts = plan["conflicts"]
+        if mode == "merge" and conflicts:
+            names = "\n".join(conflicts[:5])
+            raise SafetyError(f"Merge found {len(conflicts)} different files or file/folder conflicts. Nothing was changed. Choose Replace conflicting files or Clear and restart.\n{names}")
+        if mode == "restart":
+            return dict(before), set(existing) - {"."}
+        removed = set()
+        for key in conflicts:
+            removed.add(key)
+            if existing[key]["kind"] == "dir" and before[key]["kind"] == "file":
+                removed.update(name for name in existing if Path(key) in Path(name).parents)
+        expected = {key: value for key, value in existing.items() if key not in removed}
+        expected.update(before)
+        return expected, removed
+
+    def _prepare_destination(self, target: Path, existing: dict, removed: set[str]) -> None:
+        # No rmtree or shell deletion. All paths are confined to the exact app
+        # destination, and every entry must still match the approved preview.
+        self._validate_destination(target)
+        if manifest(target, self.progress) != existing:
+            raise SafetyError("The destination changed after the preview. Review it again.")
+        for relative in sorted(removed, key=lambda name: len(Path(name).parts), reverse=True):
+            path = absolute(target / relative)
+            if path == target or not within(path, target):
+                raise SafetyError("Invalid destination cleanup path.")
+            plain_path(path)
+            if fingerprint(path) != existing[relative]:
+                raise SafetyError(f"A destination item changed and was kept: {path}")
+            self.progress(f"Removing approved destination item: {relative}…")
+            if existing[relative]["kind"] == "dir":
+                path.rmdir()  # Fails if unrecognized content appeared.
+            else:
+                windows.delete_recovery_file(path)
+
+    def relocate(self, source: Path, destination_parent: Path, *, mode: str = "new",
+                 protected_mode: bool = False, preview: dict | None = None) -> dict:
+        plan = self.relocation_preview(source, destination_parent, protected_mode=protected_mode)
+        if preview is not None and plan != preview:
+            raise SafetyError("The source or destination changed after the preview. Review the move again.")
+        source, base, target = (Path(plan[key]) for key in ("source", "base", "target"))
+        root = self.validate_source(source, whole=True, protected_mode=protected_mode)
+        before, existing = plan["source_manifest"], plan["target_manifest"]
+        expected, removed = self.destination_changes(plan, mode)
         required = manifest_size(before)
-        if shutil.disk_usage(base).free < required + 64 * 1024 * 1024:
-            raise SafetyError("The destination needs room for all files plus 64 MB of working space.")
+        needed = sum(value["size"] for key, value in before.items() if value["kind"] == "file"
+                     and (existing is None or mode == "restart" or existing.get(key) != value))
+        released = sum(existing[key].get("size", 0) for key in removed) if existing else 0
+        if shutil.disk_usage(base).free + released < needed + 64 * 1024 * 1024:
+            raise SafetyError("The destination needs room for the pending files plus 64 MB of working space.")
         record = self._new_record("relocation", source, root)
-        record.update(target=str(target), manifest=before, size=required)
+        record.update(target=str(target), manifest=before, size=required,
+                      destination_mode=mode, destination_before=existing, destination_removed=sorted(removed),
+                      protected_mode=protected_mode, copy_permissions="destination")
         backup = self._backup_path(record)
         backup.parent.mkdir(parents=True, exist_ok=False)
         self.store.add(record)
-        parent.mkdir(exist_ok=True)
-        target.mkdir()  # Exclusive reservation: never merge into an existing folder.
         try:
-            self.progress("Copying data and Windows access permissions…")
+            if existing is None:
+                target.parent.mkdir(exist_ok=True)
+                target.mkdir()  # Exclusive reservation; a new folder cannot appear unnoticed.
+            else:
+                self._prepare_destination(target, existing, removed)
+            self.progress("Copying files using destination access permissions…")
             windows.copy_folder(source, target, self.store.path / f"copy-{record['id']}.log")
-            if manifest(target, self.progress) != before or manifest(source, self.progress) != before:
+            if manifest(target, self.progress) != expected or manifest(source, self.progress) != before:
                 raise SafetyError("Data changed during the copy. Close the app before trying again.")
             record["status"] = "switching"
             self.store.save(record)
@@ -410,9 +531,15 @@ class Manager:
                 record["status"] = "needs attention"
             record["error"] = str(exc)
             self.store.save(record)
-            raise SafetyError(f"Relocation stopped: {exc}\nAny copied data was kept at {target}. See Recovery for details.") from exc
+            raise SafetyError(f"Relocation stopped: {exc}\nAny copied data was kept at {target}. Select Retry copy in Recovery to merge, replace conflicts, or clear and restart. See Recovery for details.") from exc
         # The link and verified destination are now committed. From this point a
         # failure must never restore a partially deleted original directory.
+        for previous in self.store.records:
+            if (previous is not record and previous.get("kind") == "relocation"
+                    and previous.get("status") == "copy failed"
+                    and previous.get("source") == str(source) and previous.get("target") == str(target)):
+                previous.update(status="retried", retry_id=record["id"])
+                self.store.save(previous)
         try:
             self.progress("Verified. Removing the original data to release space…")
             self.discard(record)
@@ -540,7 +667,8 @@ class Manager:
             elif source.exists() and linked(source) and source.resolve() == Path(record["target"]).resolve():
                 record["status"] = "relocated · cleanup pending" if backup.exists() else "relocated"
             elif backup.exists() and not os.path.lexists(source):
-                self.validate_source(source, whole=True, missing=True)
+                self.validate_source(source, whole=True, missing=True,
+                                     protected_mode=record.get("protected_mode", False))
                 backup.rename(source)
                 record["status"] = "copy failed"
             else:

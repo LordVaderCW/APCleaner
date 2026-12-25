@@ -4,11 +4,33 @@ import sys
 import tempfile
 import unittest
 from unittest.mock import patch
+from types import SimpleNamespace
 
 from apcleaner import windows
 
 
 class LockDiagnosticsTests(unittest.TestCase):
+    @unittest.skipUnless(os.name == "nt", "Windows copy command")
+    def test_copy_uses_destination_permissions_and_keeps_precise_error(self):
+        with tempfile.TemporaryDirectory(prefix="APCleaner-copy-log-") as temp:
+            log = Path(temp) / "copy.log"
+            log.write_text("ERROR 5 (0x00000005) Copying File\nAccess is denied.\n", encoding="utf-16")
+            with patch.object(windows.subprocess, "run", return_value=SimpleNamespace(returncode=8)) as run:
+                with self.assertRaisesRegex(OSError, "Access is denied"):
+                    windows.copy_folder(Path(temp) / "source", Path(temp) / "target", log)
+            command = run.call_args.args[0]
+            self.assertIn("/COPY:DAT", command)
+            self.assertNotIn("/COPY:DATS", command)
+            self.assertNotIn("/MIR", command)
+            self.assertNotIn("/MOVE", command)
+
+    def test_protected_move_refuses_own_extracted_runtime(self):
+        with tempfile.TemporaryDirectory(prefix="APCleaner-runtime-test-") as temp:
+            source = Path(temp)
+            with patch.object(sys, "_MEIPASS", str(source / "_MEI123"), create=True):
+                with self.assertRaisesRegex(OSError, "running from inside"):
+                    windows.check_runtime_outside(source)
+
     def test_loaded_module_lookup_uses_original_path_when_restart_manager_misses_it(self):
         path, original = Path("recovery/module.dll"), Path("original/module.dll")
         with patch.object(windows, "_restart_manager_users", return_value=[]), patch.object(windows, "_module_users", return_value=[{"name": "Camera host", "pid": 12}]) as modules:

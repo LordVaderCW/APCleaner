@@ -42,7 +42,7 @@ def main():
     try:
         store = Store(profile / "AppData" / "Local" / "APCleaner")
         lock = InstanceLock(store.path / "instance.lock")
-        Manager(roots_for(profile, True), store).reconcile()
+        Manager(roots_for(profile), store).reconcile()
         app = App(profile, store, lock, demo=args.demo)
         app.mainloop()
     except Exception as exc:

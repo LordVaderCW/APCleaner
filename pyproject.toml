@@ -1,6 +1,6 @@
 [project]
 name = "apcleaner"
-version = "0.1.2"
+version = "0.2.0"
 description = "A careful Windows app-data manager with verified relocation and registry previews"
 requires-python = ">=3.12"
 dependencies = []

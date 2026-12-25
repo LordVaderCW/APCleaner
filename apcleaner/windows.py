@@ -85,17 +85,41 @@ def has_extra_streams(path: Path) -> bool:
 
 
 def copy_folder(source: Path, target: Path, log: Path) -> None:
-    """Robocopy preserves NTFS access rules, attributes and timestamps."""
+    """Copy content, attributes and times; use the destination's access rules.
+
+    Copying source DACLs (/COPY:S) requires additional privileges and can lock
+    the user out of the new tree. Never fall back silently after a security error.
+    """
     if os.name != "nt":
         raise OSError("Relocation is available on Windows only.")
     command = [str(Path(os.environ["SystemRoot"]) / "System32" / "robocopy.exe"),
-               str(source), str(target), "/E", "/COPY:DATS", "/DCOPY:DAT",
+               str(source), str(target), "/E", "/COPY:DAT", "/DCOPY:DAT",
                "/R:0", "/W:0", "/XJ", "/SL", "/NP", "/NFL", "/NDL",
                f"/UNILOG:{log}"]
     result = subprocess.run(command, creationflags=subprocess.CREATE_NO_WINDOW,
                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     if result.returncode >= 8:
-        raise OSError(f"Some files could not be copied. Close the app and try again. Log: {log}")
+        detail = ""
+        try:
+            lines = log.read_text(encoding="utf-16").splitlines()
+            errors = [" ".join(lines[index:index + 2]).strip() for index, line in enumerate(lines)
+                      if "ERROR " in line or "0x" in line]
+            detail = "\n".join(errors[:3])
+        except (OSError, UnicodeError):
+            pass
+        raise OSError(f"Copy incomplete (Robocopy code {result.returncode}). The original folder has not been switched. "
+                      "Close apps for file locks; use Administrator mode or check the destination's access permissions for access-denied errors. "
+                      f"Retry copy in Recovery can reuse completed files.\n{detail}\nLog: {log}")
+
+
+def check_runtime_outside(source: Path) -> None:
+    """A running portable executable cannot safely move its own extracted files."""
+    paths = [Path(sys.executable), Path(__file__), Path.cwd()]
+    if getattr(sys, "_MEIPASS", None):
+        paths.append(Path(sys._MEIPASS))
+    source = Path(os.path.abspath(source))
+    if any(path == source or source in path.parents for path in (Path(os.path.abspath(p)) for p in paths)):
+        raise OSError("APCleaner is running from inside this folder. Close it and launch the source version or the folder build from outside this folder before moving it.")
 
 
 def create_junction(link: Path, target: Path) -> None:

@@ -1,3 +1,3 @@
 """APCleaner: careful, local-only Windows app-data management."""
 
-__version__ = "0.1.2"
+__version__ = "0.2.0"
