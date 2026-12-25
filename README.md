@@ -70,6 +70,8 @@ This is deliberately not an unrestricted registry search-and-replace. It exclude
 ## Recovery and operation records
 
 - History and copy logs: `<profile>\AppData\Local\APCleaner`.
+- The Recovery list's **To free** column shows remaining original/recovery data, not the historical operation size. Completed moves show **0 B** and **Relocated · original removed**; select the row to see its original size. **Free selected space** processes only pending recovery copies and leaves completed history entries alone. Failed or uncertain operations show **Review** rather than an estimated amount available for deletion.
+- **Clear completed history** removes finished entries from the Recovery list without deleting app files or changing registry values. Pending, failed, uncertain operations and entries with remaining recovery data are retained. The confirmation warns if saved registry undo information will also be removed; export history first to retain a readable record. Copy log files are kept for diagnostics.
 - Recovery data: `<AppData area>\.APCleaner-recovery\<operation id>\data`.
 - `history.sqlite3` records file manifests, paths, transaction states and original registry values using durable per-operation transactions. Keep it if you need recovery; do not hand-edit it. **Export history** creates a readable JSON copy. History can contain personal paths and registry value contents.
 - Interrupted operations are reconciled at startup. No unverified destination is automatically deleted. Check Recovery for `needs attention`, `copy failed`, `deleting`, or `relocated · cleanup pending` entries. Open the recovery folder and inspect the original/destination paths before manually resolving exceptional cases.

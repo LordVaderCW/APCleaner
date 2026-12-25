@@ -12,7 +12,7 @@ import traceback
 
 from . import __version__, registry, windows
 from .core import (Cancelled, Folder, Manager, SafetyError, Scan, Store,
-                   format_size, manifest_size, plain_path, roots_for, scan_roots)
+                   can_discard, format_size, manifest_size, plain_path, recovery_size, roots_for, scan_roots)
 
 BG = "#f3f5f9"
 INK = "#18243b"
@@ -201,7 +201,7 @@ class App(tk.Tk):
         self._layout()
         self.manager = Manager(roots_for(profile), store, self.progress)
         self.protocol("WM_DELETE_WINDOW", self.close)
-        self.after(80, self.poll)
+        self._poll_id = self.after(80, self.poll)
         self.refresh_history()
         self.show_page("Overview")
 
@@ -372,7 +372,7 @@ class App(tk.Tk):
     def _recovery(self, page):
         self.title_block(page, "Your changes, with a paper trail.",
                          "Restore a cleanup, undo registry edits, or permanently free cleanup space. Successful relocations keep no original backup.")
-        self.history_tree = self.table(page, [("date", "When", 145), ("action", "Action", 115), ("app", "Item", 190), ("size", "Size", 80), ("status", "Status", 180)])
+        self.history_tree = self.table(page, [("date", "When", 145), ("action", "Action", 115), ("app", "Item", 190), ("size", "To free", 90), ("status", "Status", 180)])
         self.history_tree.configure(selectmode="extended")
         self.history_tree.bind("<Control-a>", lambda _: self.history_tree.selection_set(self.history_tree.get_children()))
         self.history_tree.bind("<<TreeviewSelect>>", self.history_detail)
@@ -389,6 +389,7 @@ class App(tk.Tk):
         retry.pack(fill="x", pady=(8, 0))
         self.button(retry, "Retry copy…", self.retry_copy)
         self.button(retry, "Open destination", self.open_destination)
+        self.button(retry, "Clear completed history…", self.clear_history)
 
     def show_page(self, name):
         for page in self.pages.values():
@@ -444,7 +445,7 @@ class App(tk.Tk):
                         messagebox.showerror("Operation stopped", str(error), parent=self)
         except queue.Empty:
             pass
-        self.after(80, self.poll)
+        self._poll_id = self.after(80, self.poll)
 
     def start_scan(self):
         roots = roots_for(self.profile)
@@ -653,13 +654,14 @@ class App(tk.Tk):
         total = 0
         for index in reversed(range(len(self.store.records))):
             record = self.store.records[index]
-            pending = record["status"] in {"stored", "relocated · cleanup pending", "deleting"}
-            size = record.get("remaining_size", record.get("size", 0)) if pending else record.get("size", 0)
+            size = recovery_size(record)
             status = "Relocated · cleanup pending" if record["status"] == "deleting" and record["kind"] == "relocation" else record["status"]
+            if status == "relocated":
+                status = "Relocated · original removed"
+            needs_review = record["status"] in {"preparing", "switching", "restoring", "needs attention", "copy failed"}
             self.history_tree.insert("", "end", iid=str(index), values=(record["created"], record["kind"], Path(record["source"]).name,
-                                     format_size(size), status))
-            if pending:
-                total += size
+                                     "Review" if needs_review else format_size(size), status))
+            total += size
         self.metrics["recovery"].set(format_size(total))
 
     def selected_record(self):
@@ -678,7 +680,19 @@ class App(tk.Tk):
                 detail += f"\nDestination: {record['target']}"
             elif record.get("backup"):
                 detail += f"\nRecovery: {record['backup']}"
-            if record.get("error"):
+            detail += f"\nOriginal operation size: {format_size(record.get('size', 0))}"
+            status = record["status"]
+            if status == "relocated":
+                detail += "\nOriginal data already removed. Nothing remains to free; this row is history."
+            elif status == "retried":
+                detail += "\nReplaced by a later relocation attempt. Use its newer history entry."
+            elif status in {"backup removed", "restored", "not moved", "registry updated"}:
+                detail += "\nNo recovery copy remains to free for this entry."
+            elif status == "copy failed":
+                detail += "\nCopy incomplete. Use Retry copy to review the destination and resume or clear it."
+            elif can_discard(record):
+                detail += f"\nRemaining recovery data: {format_size(recovery_size(record))}"
+            if record.get("error") and status != "retried":
                 detail += f"\nAttention: {record['error']}"
             self.history_info.set(detail)
 
@@ -699,8 +713,16 @@ class App(tk.Tk):
                       lambda report: self.action_done(f"Restored {report['changed']} registry values. Skipped {len(report['skipped'])} changed or unavailable values."))
 
     def discard(self):
-        records = self.selected_records()
-        if records and messagebox.askyesno("Permanently free space?", f"Permanently delete {len(records)} selected recovery copies?\n\nUp to {format_size(sum(item.get('remaining_size', item.get('size', 0)) for item in records))} can be released. This cannot be undone and does not use the Recycle Bin.\n\nFor incomplete relocations, only leftover original data is deleted; the linked destination stays in use.", icon="warning", parent=self):
+        selected = self.selected_records()
+        if not selected:
+            return
+        records = [record for record in selected if can_discard(record)]
+        if not records:
+            messagebox.showinfo("Nothing to free", "The selected entries have no recovery copies ready for removal. Successful relocations already removed their original data; their rows remain as history.\n\nFor a failed copy, use Retry copy. For an entry marked needs attention, review its details.", parent=self)
+            return
+        skipped = len(selected) - len(records)
+        note = f"\n\n{skipped} other selected history entries will be left unchanged." if skipped else ""
+        if messagebox.askyesno("Permanently free space?", f"Permanently delete {len(records)} selected recovery copies?\n\nUp to {format_size(sum(recovery_size(item) for item in records))} can be released. This cannot be undone and does not use the Recycle Bin.\n\nFor completed moves with pending cleanup, only leftover original data is deleted; the linked destination stays in use.{note}", icon="warning", parent=self):
             self.work(lambda: self.batch(records, self.manager.discard), self.batch_done)
 
     def selected_records(self):
@@ -708,6 +730,19 @@ class App(tk.Tk):
         if not selected:
             messagebox.showinfo("Select recovery items", "Select one or more rows. Hold Ctrl or Shift to select several, or press Ctrl+A to select all.", parent=self)
         return [self.store.records[int(index)] for index in selected]
+
+    def clear_history(self):
+        def reviewed(records):
+            if not records:
+                messagebox.showinfo("No completed history to clear", "Pending, failed, and uncertain operations stay in Recovery until they are resolved.", parent=self)
+                return
+            undo = sum(bool(record.get("registry")) for record in records)
+            note = (f"\n\n{undo} entries contain saved registry edits. Clearing them also removes their registry undo information. "
+                    "Use Export history first if you want to keep those records." if undo else "")
+            if messagebox.askyesno("Clear completed history?", f"Remove {len(records)} completed entries from the Recovery list?\n\nThis clears history only. No app files or registry values will be changed. Pending and failed operations will remain.{note}\n\nCleared history cannot be restored here.", icon="warning", parent=self):
+                self.work(lambda: self.manager.clear_history(records),
+                          lambda count: self.action_done(f"Cleared {count} completed history entries. No app files were deleted."))
+        self.work(self.manager.clearable_history, reviewed)
 
     def batch(self, records, action):
         completed, errors = 0, []
@@ -731,6 +766,7 @@ class App(tk.Tk):
 
     def action_done(self, message):
         self.refresh_history()
+        self.history_info.set("Select a change to inspect its paths and status.")
         messagebox.showinfo("Done", message, parent=self)
 
     def open_path(self, path):
@@ -786,3 +822,9 @@ class App(tk.Tk):
             return
         self.lock.close()
         self.destroy()
+
+    def destroy(self):
+        if getattr(self, "_poll_id", None) is not None:
+            self.after_cancel(self._poll_id)
+            self._poll_id = None
+        super().destroy()

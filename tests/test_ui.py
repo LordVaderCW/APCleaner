@@ -10,6 +10,89 @@ from apcleaner.windows import InstanceLock
 
 @unittest.skipUnless(os.name == "nt", "Windows Tk smoke test")
 class UITests(unittest.TestCase):
+    def recovery_app(self):
+        from apcleaner.ui import App
+        temporary = tempfile.TemporaryDirectory(prefix="APCleaner-recovery-ui-")
+        self.addCleanup(temporary.cleanup)
+        profile = Path(temporary.name)
+        store = Store(profile / "AppData" / "Local" / "APCleaner")
+        app = App(profile, store, InstanceLock(store.path / "instance.lock"), demo=True)
+        app.withdraw()
+        self.addCleanup(app.close)
+        app.work = lambda job, done, **kwargs: done(job())
+        return app
+
+    def test_mixed_selection_deletes_only_pending_originals(self):
+        app = self.recovery_app()
+        local = app.profile / "AppData" / "Local"
+        source = local / "RemoveMe"
+        source.mkdir()
+        (source / "data").write_text("old")
+        pending = app.manager.quarantine(source)
+        completed = {"id": "history-only", "kind": "relocation", "status": "relocated",
+                     "source": str(local / "MovedApp"), "target": str(app.profile / "Relocated" / "MovedApp"),
+                     "size": 9 * 1024**3, "created": "2026-12-25"}
+        target = Path(completed["target"])
+        target.mkdir()
+        (target / "live").write_text("live app data")
+        app.store.add(completed)
+        app.refresh_history()
+        app.history_tree.selection_set(app.history_tree.get_children())
+        with patch("apcleaner.ui.messagebox.askyesno", return_value=True) as confirm, patch("apcleaner.ui.messagebox.showinfo"), patch.object(app.manager, "discard", wraps=app.manager.discard) as discard:
+            app.discard()
+        discard.assert_called_once_with(pending)
+        self.assertIn("3 B", confirm.call_args.args[1])
+        self.assertNotIn("9.0 GB", confirm.call_args.args[1])
+        self.assertIn("1 other selected", confirm.call_args.args[1])
+        self.assertEqual(pending["status"], "backup removed")
+        self.assertFalse(Path(pending["backup"]).exists())
+        self.assertEqual((target / "live").read_text(), "live app data")
+        self.assertEqual(app.history_tree.set("1", "size"), "0 B")
+
+    def test_empty_pending_folder_is_still_eligible_and_failed_copy_is_not(self):
+        app = self.recovery_app()
+        local = app.profile / "AppData" / "Local"
+        source = local / "EmptyApp"
+        source.mkdir()
+        record = app.manager.quarantine(source)
+        app.refresh_history()
+        app.history_tree.selection_set("0")
+        with patch("apcleaner.ui.messagebox.askyesno", return_value=True), patch("apcleaner.ui.messagebox.showinfo"):
+            app.discard()
+        self.assertFalse(Path(record["backup"]).exists())
+        failed = {"id": "failed", "kind": "relocation", "status": "copy failed",
+                  "source": str(local / "FailedApp"), "size": 1000, "created": "2026-12-25"}
+        app.store.add(failed)
+        app.refresh_history()
+        self.assertEqual(app.history_tree.set("1", "size"), "Review")
+        app.history_tree.selection_set("1")
+        with patch("apcleaner.ui.messagebox.askyesno") as confirm, patch("apcleaner.ui.messagebox.showinfo") as info, patch.object(app.manager, "discard") as discard:
+            app.discard()
+        discard.assert_not_called()
+        confirm.assert_not_called()
+        self.assertIn("Retry copy", info.call_args.args[1])
+
+    def test_clear_completed_history_confirms_undo_loss_and_keeps_pending(self):
+        app = self.recovery_app()
+        local = app.profile / "AppData" / "Local"
+        completed = {"id": "completed", "kind": "registry update", "status": "registry updated",
+                     "source": str(local / "ExampleApp"), "size": 0, "created": "2026-12-25",
+                     "registry": [{"old": "saved original value"}]}
+        app.store.add(completed)
+        source = local / "PendingApp"
+        source.mkdir()
+        pending = app.manager.quarantine(source)
+        with patch("apcleaner.ui.messagebox.askyesno", return_value=False) as confirm:
+            app.clear_history()
+        self.assertIn("registry undo information", confirm.call_args.args[1])
+        self.assertEqual(len(app.store.records), 2)
+        with patch("apcleaner.ui.messagebox.askyesno", return_value=True), patch("apcleaner.ui.messagebox.showinfo"):
+            app.clear_history()
+        self.assertEqual(app.store.records, [pending])
+        self.assertEqual(len(Store(app.store.path).records), 1)
+        self.assertTrue(Path(pending["backup"]).exists())
+        self.assertEqual(len(app.history_tree.get_children()), 1)
+
     def test_destination_dialog_requires_conflict_choice_and_typed_confirmation(self):
         import tkinter as tk
         from apcleaner.ui import RelocationDialog
@@ -66,6 +149,18 @@ class UITests(unittest.TestCase):
                 self.assertTrue(source.is_junction())
                 self.assertEqual((source / "data").read_text(), "sample")
                 self.assertFalse(Path(store.records[0]["backup"]).exists())
+                self.assertEqual(app.history_tree.heading("size", "text"), "To free")
+                self.assertEqual(app.history_tree.set("0", "size"), "0 B")
+                self.assertEqual(app.history_tree.set("0", "status"), "Relocated · original removed")
+                app.history_tree.selection_set("0")
+                app.history_detail()
+                self.assertIn("already removed", app.history_info.get())
+                with patch("apcleaner.ui.messagebox.askyesno") as confirm, patch("apcleaner.ui.messagebox.showinfo") as info, patch.object(app.manager, "discard") as discard:
+                    app.discard()
+                discard.assert_not_called()
+                confirm.assert_not_called()
+                self.assertEqual(info.call_args.args[0], "Nothing to free")
+                self.assertEqual((source / "data").read_text(), "sample")
                 with patch("apcleaner.ui.messagebox.showwarning") as warning:
                     app.batch_done((0, ["Close Chrome before retrying cleanup."]))
                     self.assertIn("Close Chrome", warning.call_args.args[1])

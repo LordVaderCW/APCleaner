@@ -266,6 +266,20 @@ def manifest_size(data: dict) -> int:
     return sum(item.get("size", 0) for item in data.values())
 
 
+def can_discard(record: dict) -> bool:
+    """Whether a journal entry represents original data awaiting deletion."""
+    return (record.get("kind") in {"cleanup", "removed folder", "relocation"}
+            and record.get("status") in {"stored", "relocated · cleanup pending", "deleting"})
+
+
+def recovery_size(record: dict) -> int:
+    return record.get("remaining_size", record.get("size", 0)) if can_discard(record) else 0
+
+
+def completed_history(record: dict) -> bool:
+    return record.get("status") in {"relocated", "retried", "backup removed", "restored", "not moved", "registry updated"}
+
+
 class Store:
     def __init__(self, path: Path):
         self.path = plain_path(path, missing=True)
@@ -304,12 +318,46 @@ class Store:
         self.save(record)
         return record
 
+    def remove(self, records: list[dict]) -> None:
+        """Remove journal rows transactionally; never remove operation data files."""
+        plain_path(self.path)
+        plain_path(self.file)
+        try:
+            with closing(sqlite3.connect(self.file)) as connection, connection:
+                connection.execute("PRAGMA synchronous=FULL")
+                for record in records:
+                    result = connection.execute("DELETE FROM operations WHERE id=? AND body=?",
+                                                (record["id"], json.dumps(record)))
+                    if result.rowcount != 1:
+                        raise SafetyError("History changed after the preview. Nothing was cleared. Reopen APCleaner and review it again.")
+        except sqlite3.DatabaseError as exc:
+            raise SafetyError(f"Could not clear history. No files were deleted: {exc}") from exc
+        ids = {record["id"] for record in records}
+        self.records[:] = [record for record in self.records if record["id"] not in ids]
+
 
 class Manager:
     def __init__(self, roots: list[Root], store: Store,
                  progress: Callable[[str], None] = lambda _: None):
         self.roots = [root for root in roots if appdata_root(root)]
         self.store, self.progress = store, progress
+
+    def clearable_history(self) -> list[dict]:
+        result = []
+        for record in self.store.records:
+            if not completed_history(record):
+                continue
+            if record.get("backup") and os.path.lexists(self._backup_path(record)):
+                continue  # Even a completed-looking row must not orphan recovery data.
+            result.append(record)
+        return result
+
+    def clear_history(self, records: list[dict]) -> int:
+        allowed = self.clearable_history()
+        if any(record not in allowed for record in records):
+            raise SafetyError("Only completed history without remaining recovery data can be cleared. Nothing was cleared.")
+        self.store.remove(records)
+        return len(records)
 
     def validate_source(self, path: Path, *, whole: bool = False, missing: bool = False,
                         protected_mode: bool = False) -> Root:
@@ -573,7 +621,7 @@ class Manager:
 
     def discard(self, record: dict) -> int:
         """Delete only the recorded backup, never original or relocated live data."""
-        if record["status"] not in {"stored", "relocated · cleanup pending", "deleting"}:
+        if not can_discard(record):
             raise SafetyError("This operation is not ready for permanent backup removal.")
         backup = self._backup_path(record)
         actual = manifest(backup, self.progress)

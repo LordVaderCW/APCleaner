@@ -84,6 +84,44 @@ class FilesystemTests(unittest.TestCase):
         self.assertFalse(Path(record["backup"]).exists())
         self.assertEqual(recreated.read_text(), "new data")
 
+    def test_clear_history_removes_only_finished_rows_and_preserves_files(self):
+        done = self.manager.quarantine(self.file("Finished/old").parent)
+        self.manager.discard(done)
+        pending = self.manager.quarantine(self.file("Pending/keep").parent)
+        live = self.file("Finished/new", "live data")
+        failed = self.manager._new_record("relocation", self.local / "Failed", self.root)
+        failed.update(status="copy failed", target=str(self.destination / "Local" / "Failed"))
+        self.store.add(failed)
+        self.assertEqual(self.manager.clearable_history(), [done])
+        self.assertEqual(self.manager.clear_history([done]), 1)
+        self.assertEqual({row["id"] for row in Store(self.store.path).records}, {pending["id"], failed["id"]})
+        self.assertTrue(Path(pending["backup"]).exists())
+        self.assertEqual(live.read_text(), "live data")
+
+    def test_clear_history_refuses_rows_with_remaining_recovery_data(self):
+        record = self.manager.quarantine(self.file().parent)
+        record["status"] = "relocated"
+        self.store.save(record)
+        self.assertFalse(self.manager.clearable_history())
+        with self.assertRaises(SafetyError):
+            self.manager.clear_history([record])
+        self.assertTrue(Path(record["backup"]).exists())
+        self.assertEqual(len(Store(self.store.path).records), 1)
+
+    def test_clear_history_rolls_back_all_rows_if_journal_changed(self):
+        records = []
+        for name in ["First", "Second"]:
+            record = self.manager.quarantine(self.file(f"{name}/old").parent)
+            self.manager.discard(record)
+            records.append(record)
+        other = Store(self.store.path)
+        other.records[1]["status"] = "needs attention"
+        other.save(other.records[1])
+        with self.assertRaisesRegex(SafetyError, "History changed"):
+            self.manager.clear_history(records)
+        self.assertEqual(len(self.store.records), 2)
+        self.assertEqual(len(Store(self.store.path).records), 2)
+
     def test_changed_backup_not_deleted(self):
         path = self.file()
         record = self.manager.quarantine(path.parent)
