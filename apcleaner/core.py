@@ -40,6 +40,13 @@ class SafetyError(Exception):
     """An operation cannot be completed without risking user data."""
 
 
+class VerificationBlocked(SafetyError):
+    def __init__(self, issues, source, base, protected_mode):
+        super().__init__(f"{len(issues)} files or folders need attention before moving. No move was started.")
+        self.issues = issues
+        self.source, self.base, self.protected_mode = source, base, protected_mode
+
+
 class Cancelled(Exception):
     pass
 
@@ -160,10 +167,11 @@ def cache_reason(root: Root, relative: Path) -> str | None:
 
 
 def scan_roots(roots: list[Root], cancel: threading.Event | None = None,
-               progress: Callable[[str], None] = lambda _: None) -> Scan:
+               progress: Callable[[str], None] = lambda _: None,
+               overall: Callable[[float], None] = lambda _: None) -> Scan:
     result = Scan()
     cutoff = time.time_ns() - 7 * 86400 * 1_000_000_000
-    for root in roots:
+    for root_index, root in enumerate(roots):
         check_cancel(cancel)
         if not appdata_root(root):
             continue
@@ -173,7 +181,8 @@ def scan_roots(roots: list[Root], cancel: threading.Event | None = None,
         except (OSError, SafetyError):
             result.skipped += 1
             continue
-        for top in children:
+        for child_index, top in enumerate(children):
+            overall(100 * (root_index + child_index / max(len(children), 1)) / max(len(roots), 1))
             check_cancel(cancel)
             if top.name.casefold() in {VAULT.casefold(), "apcleaner"}:
                 continue
@@ -225,6 +234,7 @@ def scan_roots(roots: list[Root], cancel: threading.Event | None = None,
                 result.skipped += 1
     result.folders.sort(key=lambda item: item.size, reverse=True)
     result.candidates.sort(key=lambda item: item.size, reverse=True)
+    overall(100)
     return result
 
 
@@ -248,17 +258,39 @@ def fingerprint(path: Path) -> dict:
     return {"kind": "file", "size": after.st_size, "sha256": digest.hexdigest()}
 
 
-def manifest(path: Path, progress: Callable[[str], None] = lambda _: None) -> dict:
-    result = {".": fingerprint(path)}
-    stack = [path] if path.is_dir() else []
+def manifest(path: Path, progress: Callable[[str], None] = lambda _: None, *,
+             issues: list | None = None, check_delete: bool = False) -> dict:
+    """Strict by default; preflight may collect all blockers without mutating data."""
+    result = {}
+    def blocked(current, exc):
+        if issues is None:
+            if isinstance(exc, OSError) and not exc.filename:
+                exc.filename = str(current)
+            raise exc
+        issues.append({"path": str(current), "reason": str(exc), "users": []})
+    def check(current):
+        try:
+            record = fingerprint(current)
+            result[str(current.relative_to(path))] = record
+        except (OSError, SafetyError) as exc:
+            blocked(current, exc)
+            return False
+        if check_delete:
+            try:
+                windows.check_relocation_access(current)
+            except OSError as exc:
+                blocked(current, exc)
+        return record["kind"] == "dir"
+    stack = [path] if check(path) else []
     while stack:
         current = stack.pop()
-        for child in current.iterdir():
-            progress(f"Checking {child.name}…")
-            record = fingerprint(child)
-            result[str(child.relative_to(path))] = record
-            if record["kind"] == "dir":
-                stack.append(child)
+        try:
+            for child in current.iterdir():
+                progress(f"Checking {child.name}…")
+                if check(child):
+                    stack.append(child)
+        except OSError as exc:
+            blocked(current, exc)
     return result
 
 
@@ -277,7 +309,7 @@ def recovery_size(record: dict) -> int:
 
 
 def completed_history(record: dict) -> bool:
-    return record.get("status") in {"relocated", "retried", "backup removed", "restored", "not moved", "registry updated"}
+    return record.get("status") in {"relocated", "retried", "backup removed", "restored", "not moved", "registry updated", "junction added"}
 
 
 class Store:
@@ -338,9 +370,11 @@ class Store:
 
 class Manager:
     def __init__(self, roots: list[Root], store: Store,
-                 progress: Callable[[str], None] = lambda _: None):
+                 progress: Callable[[str], None] = lambda _: None,
+                 overall: Callable[[float], None] = lambda _: None):
         self.roots = [root for root in roots if appdata_root(root)]
         self.store, self.progress = store, progress
+        self.overall = overall
 
     def clearable_history(self) -> list[dict]:
         result = []
@@ -415,7 +449,7 @@ class Manager:
 
     def clean(self, candidates: list[Candidate]) -> dict:
         report = {"count": 0, "bytes": 0, "skipped": []}
-        for candidate in candidates:
+        for index, candidate in enumerate(candidates):
             self.progress(f"Storing {candidate.path.name} in Recovery…")
             try:
                 self.quarantine(candidate.path, candidate=candidate)
@@ -423,15 +457,67 @@ class Manager:
                 report["bytes"] += candidate.size
             except (OSError, SafetyError) as exc:
                 report["skipped"].append(f"{candidate.path}: {exc}")
+            self.overall(100 * (index + 1) / max(len(candidates), 1))
         return report
 
-    def relocation_preview(self, source: Path, destination_parent: Path, *, protected_mode: bool = False) -> dict:
+    def junction_preview(self, source: Path, target: Path, *, protected_mode: bool = False) -> dict:
+        source = absolute(source)
+        root = self.validate_source(source, whole=True, missing=True, protected_mode=protected_mode)
+        if protected_mode and not windows.is_admin():
+            raise SafetyError("Enable Administrator mode for a protected folder junction.")
+        plain_path(source.parent)
+        if os.path.lexists(source):
+            raise SafetyError("The original path already exists. Add a junction only after the folder has been moved. Use Relocate to move existing data and create its junction together.")
+        target = plain_path(target)
+        if not target.is_dir():
+            raise SafetyError("Junctions require a destination folder, not an individual file.")
+        if excluded_location(target) or target == Path(target.anchor):
+            raise SafetyError("Choose an app-data destination folder, not ProgramData or a drive root.")
+        if any(within(target, item.path) or within(item.path, target) for item in self.roots):
+            raise SafetyError("Choose a destination outside the managed AppData folders.")
+        windows.check_local_ntfs(source.parent)
+        windows.check_local_ntfs(target)
+        info = target.stat()
+        return {"source": str(source), "target": str(target), "root": str(root.path),
+                "target_identity": [info.st_dev, info.st_ino], "protected_mode": protected_mode}
+
+    def add_junction(self, source: Path, target: Path, *, protected_mode: bool = False, preview: dict) -> dict:
+        plan = self.junction_preview(source, target, protected_mode=protected_mode)
+        if plan != preview:
+            raise SafetyError("The junction paths changed after review. Nothing was linked.")
+        self.overall(25)
+        source, target = Path(plan["source"]), Path(plan["target"])
+        record = {**plan, "id": uuid.uuid4().hex, "kind": "junction", "size": 0,
+                  "status": "linking", "created": time.strftime("%Y-%m-%d %H:%M:%S")}
+        self.store.add(record)
+        try:
+            windows.create_junction(source, target)
+            self.overall(75)
+            if not source.is_junction() or source.resolve() != target.resolve():
+                raise SafetyError("The junction could not be verified. Review both paths.")
+            record["status"] = "junction added"
+        except (OSError, SafetyError) as exc:
+            record["status"] = "needs attention" if os.path.lexists(source) else "not moved"
+            record["error"] = str(exc)
+            self.store.save(record)
+            raise
+        self.store.save(record)
+        self.overall(100)
+        return record
+
+    def relocation_preview(self, source: Path, destination_parent: Path, *, protected_mode: bool = False,
+                           verify_copies: bool = True) -> dict:
         source = absolute(source)
         root = self.validate_source(source, whole=True, protected_mode=protected_mode)
+        runtime_issue = None
         if protected_mode:
             if not windows.is_admin():
                 raise SafetyError("Enable Administrator mode before using protected relocation.")
-            windows.check_runtime_outside(source)
+            try:
+                windows.check_runtime_outside(source)
+            except OSError as exc:
+                runtime_issue = {"path": exc.filename or str(source), "reason": str(exc),
+                                 "users": [{"name": "APCleaner (this process)", "pid": os.getpid()}]}
         if not source.is_dir():
             raise SafetyError("Choose an app folder.")
         base = plain_path(destination_parent)
@@ -446,17 +532,29 @@ class Manager:
         windows.check_local_ntfs(base)
         target = parent / source.name
         self._validate_destination(target)
+        self.overall(5)
         self.progress("Checking the original files before copying…")
         try:
-            before = manifest(source, self.progress)
-            existing = manifest(target, self.progress) if target.exists() else None
+            issues = [runtime_issue] if runtime_issue else []
+            before = manifest(source, self.progress, issues=issues, check_delete=True)
+            existing = manifest(target, self.progress, issues=issues) if target.exists() else None
         except OSError as exc:
             raise SafetyError(f"A file could not be read for verification. No move was started. Close affected apps and background processes, or restart Windows and retry. Administrator mode may help with access restrictions.\n{exc}") from exc
+        if issues:
+            for issue in issues:
+                self.progress(f"Identifying apps using {Path(issue['path']).name}…")
+                try:
+                    if not issue["users"]:
+                        issue["users"] = windows.file_users(Path(issue["path"]))
+                except OSError:
+                    pass
+            raise VerificationBlocked(issues, source, destination_parent, protected_mode)
+        self.overall(20)
         conflicts = [key for key, value in before.items()
                      if existing is not None and key in existing and existing[key] != value]
         return {"source": str(source), "base": str(base), "target": str(target),
                 "source_manifest": before, "target_manifest": existing,
-                "conflicts": conflicts, "protected_mode": protected_mode}
+                "conflicts": conflicts, "protected_mode": protected_mode, "verify_copies": verify_copies}
 
     def _validate_destination(self, target: Path) -> None:
         target = plain_path(target, missing=True)
@@ -467,6 +565,10 @@ class Manager:
         # Never modify data used by another known relocation, even if its junction
         # was removed or the app-folder scan has not been run in this session.
         for record in self.store.records:
+            if record.get("kind") == "Temp redirection" and record.get("status") not in {"restored", "not moved"}:
+                live = absolute(Path(record["target"]))
+                if within(target, live) or within(live, target):
+                    raise SafetyError("This destination is used by active Temp settings. Undo that Temp redirection in Recovery before reusing it for a full move.")
             if record.get("kind") == "relocation" and record.get("status") in {
                     "relocated", "relocated · cleanup pending", "deleting", "switching", "needs attention"}:
                 live = absolute(Path(record["target"]))
@@ -525,8 +627,10 @@ class Manager:
                 windows.delete_recovery_file(path)
 
     def relocate(self, source: Path, destination_parent: Path, *, mode: str = "new",
-                 protected_mode: bool = False, preview: dict | None = None) -> dict:
-        plan = self.relocation_preview(source, destination_parent, protected_mode=protected_mode)
+                 protected_mode: bool = False, preview: dict | None = None,
+                 verify_copies: bool = True) -> dict:
+        plan = self.relocation_preview(source, destination_parent, protected_mode=protected_mode,
+                                       verify_copies=verify_copies)
         if preview is not None and plan != preview:
             raise SafetyError("The source or destination changed after the preview. Review the move again.")
         source, base, target = (Path(plan[key]) for key in ("source", "base", "target"))
@@ -542,7 +646,7 @@ class Manager:
         record = self._new_record("relocation", source, root)
         record.update(target=str(target), manifest=before, size=required,
                       destination_mode=mode, destination_before=existing, destination_removed=sorted(removed),
-                      protected_mode=protected_mode, copy_permissions="destination")
+                      protected_mode=protected_mode, copy_permissions="destination", verify_copies=verify_copies)
         backup = self._backup_path(record)
         backup.parent.mkdir(parents=True, exist_ok=False)
         self.store.add(record)
@@ -553,9 +657,19 @@ class Manager:
             else:
                 self._prepare_destination(target, existing, removed)
             self.progress("Copying files using destination access permissions…")
+            self.overall(25)
             windows.copy_folder(source, target, self.store.path / f"copy-{record['id']}.log")
-            if manifest(target, self.progress) != expected or manifest(source, self.progress) != before:
+            self.overall(65)
+            if verify_copies:
+                self.progress("Verifying copied data…")
+                if manifest(target, self.progress) != expected:
+                    raise SafetyError("The copied data did not match the expected contents. The original was kept.")
+            else:
+                self.progress("Copied-data verification skipped as requested. Checking original files…")
+            self.overall(75)
+            if manifest(source, self.progress) != before:
                 raise SafetyError("Data changed during the copy. Close the app before trying again.")
+            self.overall(82)
             record["status"] = "switching"
             self.store.save(record)
             plain_path(source)
@@ -567,6 +681,7 @@ class Manager:
                 raise SafetyError("The new folder link could not be verified.")
             record["status"] = "relocated · cleanup pending"
             self.store.save(record)
+            self.overall(90)
         except Exception as exc:
             # Remove only our verified junction; never recursively delete a path here.
             try:
@@ -589,8 +704,8 @@ class Manager:
                 previous.update(status="retried", retry_id=record["id"])
                 self.store.save(previous)
         try:
-            self.progress("Verified. Removing the original data to release space…")
-            self.discard(record)
+            self.progress(("Verified. " if verify_copies else "Copy verification skipped. ") + "Removing the original data to release space…")
+            self.discard(record, progress_start=90)
         except (OSError, SafetyError) as exc:
             record["error"] = str(exc)
             self.store.save(record)
@@ -619,7 +734,7 @@ class Manager:
         record["status"] = "restored"
         self.store.save(record)
 
-    def discard(self, record: dict) -> int:
+    def discard(self, record: dict, *, progress_start: float = 0) -> int:
         """Delete only the recorded backup, never original or relocated live data."""
         if not can_discard(record):
             raise SafetyError("This operation is not ready for permanent backup removal.")
@@ -635,30 +750,31 @@ class Manager:
         if record["kind"] == "relocation":
             source, target = Path(record["source"]), plain_path(Path(record["target"]))
             plain_path(source.parent)
-            if not linked(source) or source.resolve() != target.resolve():
+            if not target.is_dir() or not linked(source) or source.resolve() != target.resolve():
                 raise SafetyError("The relocated folder link has changed. The backup was kept.")
             # On a retry, unrelated live data may have legitimately changed.
             # Every remaining original file must still have an identical copy.
             for relative, item in actual.items():
-                if item["kind"] == "file":
+                if item["kind"] == "file" and record.get("verify_copies", True):
                     self._verify_relocated_file(target, relative, item)
         record["status"] = "deleting"
         record["remaining_size"] = manifest_size(actual)
         self.store.save(record)
         blocked = []
         # No recursive deletion: each exact file is checked again before unlinking.
-        for relative, item in actual.items():
+        for index, (relative, item) in enumerate(actual.items()):
             path = backup if relative == "." else backup / relative
             if item["kind"] == "file":
                 if fingerprint(path) != item:
                     raise SafetyError(f"A recovery file changed and was kept: {path}")
-                if target is not None:
+                if target is not None and record.get("verify_copies", True):
                     self._verify_relocated_file(target, relative, item)
                 try:
                     windows.delete_recovery_file(path)
                     record["remaining_size"] -= item["size"]
                 except OSError as exc:
                     blocked.append((path, exc))
+            self.overall(progress_start + (99 - progress_start) * (index + 1) / max(len(actual), 1))
         dirs = [backup if name == "." else backup / name for name, value in actual.items() if value["kind"] == "dir"]
         for path in sorted(dirs, key=lambda item: len(item.parts), reverse=True):
             plain_path(path)
@@ -682,6 +798,7 @@ class Manager:
         record.pop("error", None)
         record.pop("blocked_files", None)
         self.store.save(record)
+        self.overall(100)
         return manifest_size(actual)
 
     def _verify_relocated_file(self, target: Path, relative: str, item: dict) -> None:
@@ -697,6 +814,22 @@ class Manager:
         """Classify interrupted steps without guessing or deleting user files."""
         changed = False
         for record in self.store.records:
+            if record.get("kind") == "junction" and record["status"] == "linking":
+                source, target = Path(record["source"]), Path(record["target"])
+                try:
+                    plain_path(source.parent)
+                    plain_path(target)
+                    valid = source.is_junction() and source.resolve() == target.resolve() and target.is_dir()
+                except (OSError, SafetyError):
+                    valid = False
+                record["status"] = "junction added" if valid else "needs attention"
+                changed = True
+                continue
+            if record.get("kind") == "Temp redirection" and record["status"] == "redirecting":
+                record["status"] = "needs attention"
+                record["error"] = "Temp settings were interrupted. Use Undo saved registry edits before retrying. Existing files were not moved."
+                changed = True
+                continue
             if record["status"] not in {"preparing", "switching", "restoring", "deleting"}:
                 continue
             backup = self._backup_path(record)

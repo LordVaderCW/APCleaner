@@ -22,6 +22,72 @@ class UITests(unittest.TestCase):
         app.work = lambda job, done, **kwargs: done(job())
         return app
 
+    def test_blocker_report_shows_full_paths_owners_and_recheck(self):
+        from apcleaner.core import VerificationBlocked
+        from apcleaner.ui import BlockersDialog
+        app = self.recovery_app()
+        source = app.profile / "AppData" / "Local" / "Temp"
+        error = VerificationBlocked([
+            {"path": str(source / "locked.bin"), "reason": "Access denied", "users": [{"name": "Example App", "pid": 1234}]},
+            {"path": str(source / "unknown.bin"), "reason": "Sharing violation", "users": []},
+        ], source, Path(app.destination.get()), True)
+        dialog = BlockersDialog(app, error)
+        self.addCleanup(lambda: dialog.destroy() if dialog.winfo_exists() else None)
+        self.assertIn("Example App (PID 1234)", dialog.report)
+        self.assertIn(str(source / "locked.bin"), dialog.report)
+        self.assertIn("Not identified", dialog.report)
+        self.assertEqual(len(dialog.tree.get_children()), 2)
+        def descendants(widget):
+            for child in widget.winfo_children():
+                yield child
+                yield from descendants(child)
+        retry = next(widget for widget in descendants(dialog) if widget.winfo_class() == "TButton" and widget.cget("text") == "Recheck and continue relocation")
+        with patch.object(app, "begin_relocation") as recheck:
+            retry.invoke()
+        recheck.assert_called_once_with(source, error.base, protected_mode=True, full=True)
+
+    def test_temp_opens_choice_before_manifest_and_demo_cannot_edit_settings(self):
+        app = self.recovery_app()
+        source = app.profile / "AppData" / "Local" / "Temp"
+        with patch.object(app, "temp_options") as options, patch.object(app.manager, "relocation_preview") as inspect:
+            app.begin_relocation(source, Path(app.destination.get()), protected_mode=True)
+        options.assert_called_once()
+        inspect.assert_not_called()
+        with patch("apcleaner.ui.messagebox.showinfo"), patch("apcleaner.ui.temp_redirect.preview") as preview:
+            app.redirect_temp(source, Path(app.destination.get()))
+        preview.assert_not_called()
+
+    def test_copy_verification_defaults_on_and_skip_requires_visible_confirmation(self):
+        app = self.recovery_app()
+        self.assertFalse(app.skip_copy_verification.get())
+        source = app.profile / "AppData" / "Local" / "Example"
+        target = Path(app.destination.get()) / "Local" / "Example"
+        plan = {"source_manifest": {".": {"kind": "dir"}}, "target_manifest": None, "verify_copies": False}
+        with patch("apcleaner.ui.messagebox.askyesno", return_value=False) as confirm, patch.object(app.manager, "relocate") as move:
+            app.registry_flow(source, target, relocation=True, preview=plan)
+        self.assertIn("VERIFICATION IS OFF", confirm.call_args.args[1])
+        self.assertIn("permanent data loss", confirm.call_args.args[1])
+        move.assert_not_called()
+
+    def test_overall_progress_is_separate_monotonic_and_reaches_100_only_on_done(self):
+        app = self.recovery_app()
+        self.assertEqual(str(app.overallbar.cget("mode")), "determinate")
+        self.assertEqual(str(app.progressbar.cget("mode")), "indeterminate")
+        app.busy = True
+        def tick():
+            app.after_cancel(app._poll_id)
+            app.poll()
+        app.overall(45)
+        app.overall(20)
+        tick()
+        self.assertEqual(app.overall_text.get(), "45%")
+        app.overall(100)
+        tick()
+        self.assertEqual(app.overall_text.get(), "99%")
+        app.events.put(("done", lambda _: None, None))
+        tick()
+        self.assertEqual(app.overall_text.get(), "100%")
+
     def test_compact_window_keeps_all_icon_actions_visible_at_minimum_size(self):
         app = self.recovery_app()
         self.assertEqual(app.current_page, "App folders")

@@ -118,8 +118,62 @@ def check_runtime_outside(source: Path) -> None:
     if getattr(sys, "_MEIPASS", None):
         paths.append(Path(sys._MEIPASS))
     source = Path(os.path.abspath(source))
-    if any(path == source or source in path.parents for path in (Path(os.path.abspath(p)) for p in paths)):
-        raise OSError("APCleaner is running from inside this folder. Close it and launch the source version or the folder build from outside this folder before moving it.")
+    for path in (Path(os.path.abspath(p)) for p in paths):
+        if path == source or source in path.parents:
+            raise OSError(13, "APCleaner is running from inside this folder. Close it and launch the source version or the folder build from outside this folder before moving it.", str(path))
+
+
+def notify_environment() -> None:
+    """Best-effort shell notification; existing processes still need restarting."""
+    if os.name != "nt":
+        return
+    user = ctypes.WinDLL("user32", use_last_error=True)
+    user.SendMessageTimeoutW.argtypes = [wintypes.HWND, wintypes.UINT, ctypes.c_size_t,
+                                       wintypes.LPCWSTR, wintypes.UINT, wintypes.UINT,
+                                       ctypes.POINTER(ctypes.c_size_t)]
+    user.SendMessageTimeoutW.restype = ctypes.c_ssize_t
+    result = ctypes.c_size_t()
+    user.SendMessageTimeoutW(0xFFFF, 0x001A, 0, "Environment", 0x0002, 1000, ctypes.byref(result))
+
+
+def check_user_writable(path: Path) -> None:
+    """Probe destination access using the same user's non-elevated token if present."""
+    import tempfile
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    security = ctypes.WinDLL("advapi32", use_last_error=True)
+    kernel.GetCurrentProcess.restype = wintypes.HANDLE
+    kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+    security.OpenProcessToken.argtypes = [wintypes.HANDLE, wintypes.DWORD, ctypes.POINTER(wintypes.HANDLE)]
+    security.GetTokenInformation.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p,
+                                           wintypes.DWORD, ctypes.POINTER(wintypes.DWORD)]
+    security.ImpersonateLoggedOnUser.argtypes = [wintypes.HANDLE]
+    token, limited = wintypes.HANDLE(), wintypes.HANDLE()
+    impersonating = False
+    if not security.OpenProcessToken(kernel.GetCurrentProcess(), 0x0008, ctypes.byref(token)):
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        elevation, size = wintypes.DWORD(), wintypes.DWORD()
+        if not security.GetTokenInformation(token, 18, ctypes.byref(elevation), ctypes.sizeof(elevation), ctypes.byref(size)):
+            raise ctypes.WinError(ctypes.get_last_error())
+        if elevation.value == 2:  # TokenElevationTypeFull: use the linked limited token.
+            if not security.GetTokenInformation(token, 19, ctypes.byref(limited), ctypes.sizeof(limited), ctypes.byref(size)):
+                raise ctypes.WinError(ctypes.get_last_error())
+            if not security.ImpersonateLoggedOnUser(limited):
+                raise ctypes.WinError(ctypes.get_last_error())
+            impersonating = True
+        # Only this newly-created, uniquely-named probe is deleted on close.
+        with tempfile.TemporaryFile(dir=path, prefix=".APCleaner-access-", mode="w+b") as probe:
+            probe.write(b"APCleaner access check")
+            probe.flush()
+            probe.seek(0)
+            if probe.read() != b"APCleaner access check":
+                raise OSError("The Temp destination failed its read/write check.")
+    finally:
+        if impersonating and not security.RevertToSelf():
+            raise RuntimeError("Could not restore the worker's security context. Restart APCleaner.")
+        if limited:
+            kernel.CloseHandle(limited)
+        kernel.CloseHandle(token)
 
 
 def create_junction(link: Path, target: Path) -> None:
@@ -127,6 +181,25 @@ def create_junction(link: Path, target: Path) -> None:
         raise OSError("Windows is required to create a folder junction.")
     import _winapi
     _winapi.CreateJunction(str(target), str(link))
+
+
+def check_relocation_access(path: Path) -> None:
+    """Probe delete sharing without deleting, renaming or closing another handle."""
+    if os.name != "nt":
+        return
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.CreateFileW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD,
+                                  ctypes.c_void_p, wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
+    kernel.CreateFileW.restype = wintypes.HANDLE
+    kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+    # DELETE access, share read/write/delete, OPEN_EXISTING, BACKUP_SEMANTICS.
+    # No DELETE_ON_CLOSE flag: this is strictly an access/sharing probe.
+    handle = kernel.CreateFileW(str(path), 0x00010000, 7, None, 3, 0x02000000, None)
+    if handle == ctypes.c_void_p(-1).value:
+        error = ctypes.WinError(ctypes.get_last_error())
+        error.filename = str(path)
+        raise error
+    kernel.CloseHandle(handle)
 
 
 def _restart_manager_users(path: Path) -> list[dict]:

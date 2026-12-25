@@ -7,7 +7,7 @@ import unittest
 from unittest.mock import patch
 
 from apcleaner import windows
-from apcleaner.core import Manager, Root, SafetyError, Store, manifest, roots_for, scan_roots
+from apcleaner.core import Manager, Root, SafetyError, VerificationBlocked, Store, manifest, roots_for, scan_roots
 
 
 @unittest.skipUnless(os.name == "nt", "Windows relocation integration")
@@ -227,6 +227,148 @@ class RelocationTests(unittest.TestCase):
         self.manager.reconcile()
         self.assertEqual(record["status"], "copy failed")
         self.assertEqual((source / "scratch").read_text(), "temporary contents")
+
+    def test_preflight_reports_all_unreadable_paths_and_owners_without_deleting(self):
+        from apcleaner import core
+        (self.source / "second").write_text("blocked too")
+        (self.target / "keep").write_text("destination kept")
+        original = core.fingerprint
+        def unreadable(path):
+            if path in (self.source / "settings", self.source / "second"):
+                raise PermissionError("Injected access denied without a filename")
+            return original(path)
+        with patch.object(core, "fingerprint", side_effect=unreadable), patch.object(windows, "file_users", return_value=[{"name": "Example App", "pid": 4321}]):
+            with self.assertRaises(VerificationBlocked) as caught:
+                self.manager.relocate(self.source, self.destination, mode="restart")
+        issues = caught.exception.issues
+        self.assertEqual({item["path"] for item in issues}, {str(self.source / "settings"), str(self.source / "second")})
+        self.assertTrue(all(item["users"][0]["pid"] == 4321 for item in issues))
+        self.assertFalse(self.store.records)
+        self.assertEqual((self.target / "keep").read_text(), "destination kept")
+
+    def test_readable_but_rename_locked_file_is_reported_then_recheck_succeeds(self):
+        locked = self.source / "settings"
+        with locked.open("rb"), patch.object(windows, "file_users", return_value=[]):
+            with self.assertRaises(VerificationBlocked) as caught:
+                self.manager.relocation_preview(self.source, self.destination)
+        self.assertIn(str(locked), [item["path"] for item in caught.exception.issues])
+        plan = self.manager.relocation_preview(self.source, self.destination)
+        self.assertIn("settings", plan["source_manifest"])
+
+    def test_failed_owner_lookup_keeps_file_reason(self):
+        with (self.source / "settings").open("rb"), patch.object(windows, "file_users", side_effect=OSError("Unavailable")):
+            with self.assertRaises(VerificationBlocked) as caught:
+                self.manager.relocation_preview(self.source, self.destination)
+        self.assertTrue(caught.exception.issues[0]["reason"])
+        self.assertEqual(caught.exception.issues[0]["users"], [])
+
+    def test_runtime_in_temp_is_in_blocker_report_with_own_pid(self):
+        import sys
+        source = self.temp_source()
+        with patch.object(windows, "is_admin", return_value=True), patch.object(sys, "_MEIPASS", str(source / "_MEI123"), create=True):
+            with self.assertRaises(VerificationBlocked) as caught:
+                self.manager.relocation_preview(source, self.destination, protected_mode=True)
+        self.assertEqual(caught.exception.issues[0]["path"], str(source / "_MEI123"))
+        self.assertEqual(caught.exception.issues[0]["users"][0]["pid"], os.getpid())
+
+    def test_manual_junction_preserves_target_and_links_missing_original(self):
+        source = self.local / "AlreadyMoved"
+        (self.target / "data").write_text("keep target")
+        plan = self.manager.junction_preview(source, self.target)
+        record = self.manager.add_junction(source, self.target, preview=plan)
+        self.assertTrue(source.is_junction())
+        self.assertEqual((source / "data").read_text(), "keep target")
+        self.assertEqual(record["status"], "junction added")
+        self.assertNotIn("backup", record)
+        record["status"] = "linking"
+        self.manager.reconcile()
+        self.assertEqual(record["status"], "junction added")
+
+    def test_manual_junction_never_replaces_existing_source(self):
+        with self.assertRaisesRegex(SafetyError, "already exists"):
+            self.manager.junction_preview(self.source, self.target)
+        self.assertEqual((self.source / "settings").read_text(), "original settings")
+
+    def test_manual_junction_stale_source_and_destination_are_rejected(self):
+        source = self.local / "AlreadyMoved"
+        plan = self.manager.junction_preview(source, self.target)
+        source.mkdir()
+        with self.assertRaises(SafetyError):
+            self.manager.add_junction(source, self.target, preview=plan)
+        source.rmdir()
+        self.target.rename(self.target.with_name("OldTarget"))
+        self.target.mkdir()
+        with self.assertRaisesRegex(SafetyError, "changed after review"):
+            self.manager.add_junction(source, self.target, preview=plan)
+        self.assertFalse(source.exists())
+
+    def test_manual_junction_failure_does_not_delete_target(self):
+        source = self.local / "AlreadyMoved"
+        (self.target / "data").write_text("keep")
+        plan = self.manager.junction_preview(source, self.target)
+        with patch.object(windows, "create_junction", side_effect=OSError("Injected link failure")):
+            with self.assertRaises(OSError):
+                self.manager.add_junction(source, self.target, preview=plan)
+        self.assertFalse(source.exists())
+        self.assertEqual((self.target / "data").read_text(), "keep")
+        self.assertEqual(self.store.records[-1]["status"], "not moved")
+
+    def test_manual_junction_respects_appdata_and_protection_boundaries(self):
+        for source in (self.base / "Outside", self.local / "Microsoft", self.local):
+            with self.assertRaises(SafetyError):
+                self.manager.junction_preview(source, self.target, protected_mode=True)
+        file = self.target / "file.txt"
+        file.write_text("not a folder")
+        with self.assertRaisesRegex(SafetyError, "individual file"):
+            self.manager.junction_preview(self.local / "Missing", file)
+        with patch.object(windows, "is_admin", return_value=False):
+            with self.assertRaises(SafetyError):
+                self.manager.junction_preview(self.local / "Temp", self.target, protected_mode=True)
+
+    def test_skip_copy_verification_does_not_read_copied_contents(self):
+        from apcleaner import core
+        self.target.rmdir()
+        fingerprint = core.fingerprint
+        def no_destination_reads(path):
+            if path == self.target or self.target in path.parents:
+                raise AssertionError("Copied data must not be fingerprinted in skip mode")
+            return fingerprint(path)
+        progress = []
+        self.manager.overall = progress.append
+        with patch.object(core, "fingerprint", side_effect=no_destination_reads):
+            record = self.manager.relocate(self.source, self.destination, verify_copies=False)
+        self.assertFalse(record["verify_copies"])
+        self.assertEqual(record["status"], "relocated")
+        self.assertFalse(Path(record["backup"]).exists())
+        self.assertEqual((self.target / "settings").read_text(), "original settings")
+        self.assertEqual(progress, sorted(progress))
+        self.assertEqual(progress[-1], 100)
+        self.assertTrue(any(0 < value < 100 for value in progress))
+
+    def test_skip_copy_verification_still_keeps_original_when_copy_reports_failure(self):
+        self.target.rmdir()
+        with patch.object(windows, "copy_folder", side_effect=OSError("Copy failed")):
+            with self.assertRaises(SafetyError):
+                self.manager.relocate(self.source, self.destination, verify_copies=False)
+        self.assertFalse(self.source.is_junction())
+        self.assertEqual((self.source / "settings").read_text(), "original settings")
+
+    def test_verification_choice_cannot_change_after_review(self):
+        plan = self.manager.relocation_preview(self.source, self.destination, verify_copies=True)
+        with self.assertRaisesRegex(SafetyError, "changed after the preview"):
+            self.manager.relocate(self.source, self.destination, mode="merge", preview=plan, verify_copies=False)
+        self.assertFalse(self.store.records)
+
+    def test_skip_mode_is_explicitly_unverified_even_if_a_copy_reports_false_success(self):
+        self.target.rmdir()
+        def bad_copy(source, target, log):
+            (target / "settings").write_text("injected bad copy")
+        with patch.object(windows, "copy_folder", side_effect=bad_copy):
+            record = self.manager.relocate(self.source, self.destination, verify_copies=False)
+        # This is the documented risk of the opt-in mode; default mode rejects it.
+        self.assertFalse(record["verify_copies"])
+        self.assertEqual((self.source / "settings").read_text(), "injected bad copy")
+        self.assertFalse(Path(record["backup"]).exists())
 
 
 if __name__ == "__main__":

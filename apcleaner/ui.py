@@ -10,9 +10,9 @@ import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 import traceback
 
-from . import __version__, registry, windows
+from . import __version__, registry, windows, temp_redirect
 from .icons import button as icon_button, icon, pixels, Tooltip
-from .core import (Cancelled, Folder, Manager, SafetyError, Scan, Store,
+from .core import (Cancelled, Folder, Manager, SafetyError, VerificationBlocked, Scan, Store,
                    can_discard, format_size, manifest_size, plain_path, recovery_size, roots_for, scan_roots)
 
 BG = "#f3f5f9"
@@ -175,6 +175,8 @@ class RelocationDialog(tk.Toplevel):
         self.entry = ttk.Entry(body, textvariable=self.confirm_name)
         self.entry.pack(fill="x", padx=24, pady=(6, 10))
         note = "Copied files use destination permissions. The original is removed only after verification; no original backup is kept."
+        if not plan.get("verify_copies", True):
+            note = "WARNING: copied-data verification is OFF. The original will be permanently deleted after the copy reports success, even if the copied data is damaged or incomplete. No original backup is kept. Original-file and path checks still run."
         if plan["protected_mode"]:
             note += " Protected mode: close apps and background processes first. Locked, changing or unsupported files stop the move. TEMP/TMP paths keep working through the folder link."
         ttk.Label(body, text=note, wraplength=730, style="Subtitle.TLabel").pack(anchor="w", padx=24, pady=6)
@@ -210,6 +212,82 @@ class RelocationDialog(tk.Toplevel):
         self.on_accept(mode)
 
 
+class BlockersDialog(tk.Toplevel):
+    """Read-only diagnostics with an explicit recheck, never force-unlock handles."""
+    def __init__(self, parent, error):
+        super().__init__(parent)
+        self.title("Files need releasing")
+        window_size(self, 700, 440, 560, 360)
+        self.transient(parent)
+        self.grab_set()
+        self.error = error
+        body = ttk.Frame(self, padding=10)
+        body.pack(fill="both", expand=True)
+        wrapped_label(body, text=f"{len(error.issues)} files or folders need attention. Close the listed apps, then recheck. "
+                      "Windows may not identify every owner. Inaccessible folders may contain more blocked files.").pack(fill="x", pady=(0, 8))
+        bottom = ttk.Frame(body)
+        bottom.pack(side="bottom", fill="x")
+        detail = tk.StringVar(value="Select a row for the full path and release guidance.")
+        info_box(bottom, detail, height=5)
+        actions = ttk.Frame(bottom)
+        actions.pack(fill="x")
+        frame = ttk.Frame(body)
+        frame.pack(fill="both", expand=True)
+        self.tree = ttk.Treeview(frame, columns=("path", "users", "reason"), show="headings", selectmode="browse")
+        for name, title, width in (("path", "File / folder", 230), ("users", "Apps using it", 220), ("reason", "Reason", 240)):
+            self.tree.heading(name, text=title)
+            self.tree.column(name, width=width, minwidth=90)
+        vertical = ttk.Scrollbar(frame, orient="vertical", command=self.tree.yview)
+        horizontal = ttk.Scrollbar(frame, orient="horizontal", command=self.tree.xview)
+        self.tree.configure(yscrollcommand=vertical.set, xscrollcommand=horizontal.set)
+        horizontal.pack(side="bottom", fill="x")
+        vertical.pack(side="right", fill="y")
+        self.tree.pack(fill="both", expand=True)
+        lines = ["APCleaner relocation blockers — no files were moved.",
+                 "Owner lookup is best effort. Unreadable folders cannot be fully inspected."]
+        for index, issue in enumerate(error.issues):
+            owners = ", ".join(f"{user['name']} (PID {user['pid']})" for user in issue["users"])
+            owners = owners or "Not identified — check reason"
+            self.tree.insert("", "end", iid=str(index), values=(issue["path"], owners, issue["reason"]))
+            lines.append(f"\n{issue['path']}\nApps: {owners}\nReason: {issue['reason']}")
+        self.report = "\n".join(lines)
+        try:
+            (parent.store.path / "relocation-blockers.txt").write_text(self.report, encoding="utf-8")
+        except OSError:
+            pass  # Diagnostics remain available in the dialog and clipboard.
+        def selected(_=None):
+            rows = self.tree.selection()
+            if rows:
+                issue = error.issues[int(rows[0])]
+                values = self.tree.item(rows[0], "values")
+                detail.set(f"{issue['path']}\nApps: {values[1]}\n{issue['reason']}\n"
+                           "Save your work and exit identified apps, including tray/background processes. "
+                           "If no owner is listed, permissions or an unreported handle may be responsible. Recheck after closing apps; restart Windows if needed.")
+        self.tree.bind("<<TreeviewSelect>>", selected)
+        def retry():
+            self.destroy()
+            parent.begin_relocation(error.source, error.base, protected_mode=error.protected_mode, full=True)
+        def copy():
+            self.clipboard_clear()
+            self.clipboard_append(self.report)
+        def location():
+            rows = self.tree.selection()
+            if rows:
+                parent.open_path(Path(error.issues[int(rows[0])]["path"]).parent)
+        def task_manager():
+            import subprocess
+            subprocess.Popen([str(Path(os.environ["SystemRoot"]) / "System32" / "Taskmgr.exe")])
+        for label, command, name in (("Recheck and continue relocation", retry, "retry"),
+                                      ("Copy blocker report", copy, "export"),
+                                      ("Open selected file location", location, "open"),
+                                      ("Open Windows Task Manager", task_manager, "summary"),
+                                      ("Close", self.destroy, "close")):
+            icon_button(actions, label, command, name=name).pack(side="left", padx=(0, 4))
+        if error.issues:
+            self.tree.selection_set("0")
+            selected()
+
+
 class App(tk.Tk):
     def __init__(self, profile: Path, store: Store, lock, *, demo: bool = False):
         super().__init__()
@@ -219,11 +297,13 @@ class App(tk.Tk):
         self.configure(bg=BG)
         self.events = queue.Queue()
         self.busy = False
+        self.latest_overall = 0.0
         self.cancel = threading.Event()
         self.scan_result = Scan()
         self.status = tk.StringVar(value="Ready. Start with a scan — it only reads your folders.")
         self.filter = tk.StringVar()
         self.protected_mode = tk.BooleanVar(value=False)
+        self.skip_copy_verification = tk.BooleanVar(value=False)
         self.destination = tk.StringVar(value=str(profile / "Relocated") if demo else r"G:\AppData")
         if demo:
             (profile / "Relocated").mkdir(exist_ok=True)
@@ -231,7 +311,7 @@ class App(tk.Tk):
         self.current_page = "App folders"
         self._style()
         self._layout()
-        self.manager = Manager(roots_for(profile), store, self.progress)
+        self.manager = Manager(roots_for(profile), store, self.progress, self.overall)
         self.protocol("WM_DELETE_WINDOW", self.close)
         self._poll_id = self.after(80, self.poll)
         self.refresh_history()
@@ -301,8 +381,13 @@ class App(tk.Tk):
         self.status_label.tooltip.text = self.status.get()
         self.progressbar = ttk.Progressbar(footer, mode="indeterminate", length=pixels(self, 75))
         self.progressbar.grid(row=0, column=1, padx=4)
+        self.overallbar = ttk.Progressbar(footer, mode="determinate", maximum=100, length=pixels(self, 80))
+        self.overallbar.grid(row=0, column=2, padx=(2, 4))
+        self.overallbar.tooltip = Tooltip(self.overallbar, "Overall operation progress, estimated by completed stages/items. The animated bar shows activity in the current step.")
+        self.overall_text = tk.StringVar(value="0%")
+        ttk.Label(footer, textvariable=self.overall_text, width=4, anchor="e").grid(row=0, column=3, padx=(0, 4))
         self.cancel_button = icon_button(footer, "Cancel scan", self.cancel.set, name="close", state="disabled")
-        self.cancel_button.grid(row=0, column=2)
+        self.cancel_button.grid(row=0, column=4)
 
     def title_block(self, parent, title, subtitle):
         # The tab already names the page; reserve its height for useful rows.
@@ -377,6 +462,9 @@ class App(tk.Tk):
         protected = ttk.Checkbutton(toolbar, text="Protected mode", variable=self.protected_mode)
         protected.pack(side="right", padx=(8, 0))
         protected.tooltip = Tooltip(protected, "Allow guarded relocation of Local/Temp and Local/D3DSCache. Requires Administrator mode.")
+        unchecked = ttk.Checkbutton(toolbar, text="Skip copy verification", variable=self.skip_copy_verification)
+        unchecked.pack(side="right", padx=(8, 0))
+        unchecked.tooltip = Tooltip(unchecked, "Skip verifying copied data before deleting the original. Risk of permanent data loss. Original-file checks and existing-destination conflict checks still run. Off by default.")
         bottom = ttk.Frame(page)
         bottom.pack(side="bottom", fill="x")
         self.folder_tree = self.table(page, [("name", "App folder", 230), ("area", "Location", 75), ("size", "Size", 65), ("state", "Status", 220)])
@@ -392,6 +480,7 @@ class App(tk.Tk):
         actions.pack(fill="x")
         self.button(actions, "Relocate selected folder…", self.relocate, primary=True, name="move")
         self.button(actions, "Review registry references…", self.existing_registry, name="registry")
+        self.button(actions, "Add folder junction…", self.add_junction, name="link")
         self.button(actions, "Open selected folder", self.open_folder, name="open")
         self.button(actions, "Remove selected app data…", self.remove_folder, name="trash")
 
@@ -432,12 +521,20 @@ class App(tk.Tk):
         # A latest-value mailbox avoids flooding Tk during large scans.
         self.latest_progress = message
 
+    def overall(self, value):
+        # Worker threads only update this mailbox; Tk is touched by poll().
+        # Reserve 100% for the complete job, including registry writes.
+        self.latest_overall = max(self.latest_overall, min(99.0, max(0.0, float(value))))
+
     def work(self, job, done, *, cancellable=False):
         if self.busy:
             return
         self.busy = True
         self.cancel.clear()
         self.latest_progress = "Working…"
+        self.latest_overall = 0.0
+        self.overallbar.configure(value=0)
+        self.overall_text.set("0%")
         self.status.set("Working…")
         for button in self.action_buttons:
             button.configure(state="disabled")
@@ -454,6 +551,8 @@ class App(tk.Tk):
     def poll(self):
         if self.busy:
             self.status.set(getattr(self, "latest_progress", "Working…")[:140])
+            self.overallbar.configure(value=self.latest_overall)
+            self.overall_text.set(f"{int(self.latest_overall)}%")
         try:
             while True:
                 kind, callback, value = self.events.get_nowait()
@@ -465,20 +564,25 @@ class App(tk.Tk):
                 self.refresh_history()
                 if kind == "done":
                     self.status.set("Done.")
+                    self.overallbar.configure(value=100)
+                    self.overall_text.set("100%")
                     callback(value)
                 else:
                     error, trace = value
                     self.status.set(str(error).splitlines()[0][:140])
                     if not isinstance(error, Cancelled):
                         (self.store.path / "last-error.log").write_text(trace, encoding="utf-8")
-                        messagebox.showerror("Operation stopped", str(error), parent=self)
+                        if isinstance(error, VerificationBlocked):
+                            BlockersDialog(self, error)
+                        else:
+                            messagebox.showerror("Operation stopped", str(error), parent=self)
         except queue.Empty:
             pass
         self._poll_id = self.after(80, self.poll)
 
     def start_scan(self):
         roots = roots_for(self.profile)
-        self.work(lambda: scan_roots(roots, self.cancel, self.progress), self.scan_done, cancellable=True)
+        self.work(lambda: scan_roots(roots, self.cancel, self.progress, self.overall), self.scan_done, cancellable=True)
 
     def scan_done(self, result):
         self.scan_result = result
@@ -568,12 +672,103 @@ class App(tk.Tk):
             return
         self.begin_relocation(folder.path, Path(self.destination.get()), protected_mode=folder.protected)
 
-    def begin_relocation(self, source, base, *, protected_mode=False):
+    def begin_relocation(self, source, base, *, protected_mode=False, full=False):
+        if protected_mode and source.name.casefold() == "temp" and not full:
+            self.temp_options(source, base)
+            return
+        verify_copies = not self.skip_copy_verification.get()
         def ready(plan):
             RelocationDialog(self, plan, lambda mode: self.registry_flow(
                 source, Path(plan["target"]), relocation=True, mode=mode,
                 protected_mode=protected_mode, preview=plan))
-        self.work(lambda: self.manager.relocation_preview(source, base, protected_mode=protected_mode), ready)
+        self.work(lambda: self.manager.relocation_preview(source, base, protected_mode=protected_mode,
+                                                          verify_copies=verify_copies), ready)
+
+    def temp_options(self, source, base):
+        dialog = tk.Toplevel(self)
+        dialog.title("Choose how to handle Temp")
+        window_size(dialog, 560, 340, 480, 300)
+        dialog.transient(self)
+        dialog.grab_set()
+        body = ttk.Frame(dialog, padding=12)
+        body.pack(fill="both", expand=True)
+        controls = ttk.Frame(body)
+        controls.pack(side="bottom", fill="x", pady=(10, 0))
+        mode = tk.StringVar(value="redirect")
+        ttk.Radiobutton(body, text="Redirect future temporary files (recommended)", variable=mode, value="redirect").pack(anchor="w", pady=(0, 5))
+        wrapped_label(body, text="Update this user's TEMP and TMP settings. Files currently in use stay where they are. "
+                      "No files are copied or deleted and no space is freed immediately. Sign out and back in afterwards; "
+                      "then use Clean up for old unused Temp files. Hardcoded old paths stay at the original folder.").pack(fill="x", pady=(0, 12))
+        ttk.Radiobutton(body, text="Move all existing files and create a junction", variable=mode, value="move").pack(anchor="w", pady=(0, 5))
+        wrapped_label(body, text="Preserve hardcoded paths through a folder junction. All files must be readable and released. "
+                      "A blockers list identifies files and apps needing attention. Run APCleaner outside the folder being moved.").pack(fill="x")
+        def accept():
+            selected = mode.get()
+            dialog.destroy()
+            if selected == "move":
+                self.begin_relocation(source, base, protected_mode=True, full=True)
+            else:
+                self.redirect_temp(source, base)
+        icon_button(controls, "Continue", accept, name="check", primary=True).pack(side="right")
+        icon_button(controls, "Cancel", dialog.destroy, name="close").pack(side="right", padx=4)
+
+    def redirect_temp(self, source, base):
+        if self.demo:
+            messagebox.showinfo("Demo mode", "Temp redirection changes real user settings and is unavailable in Demo mode.", parent=self)
+            return
+        def reviewed(plan):
+            changes = "\n".join(f"{item['name']}: " +
+                                (str(item['old']['value']) if item['old'] else '(not set)') +
+                                f"\n  → {item['new']['value']}" for item in plan['temp_registry'])
+            if not messagebox.askyesno("Redirect future temporary files?", changes +
+                    "\n\nOnly these two per-user settings will change. Existing destination contents are kept. "
+                    "No existing Temp files will move or be deleted, and no space is freed now. "
+                    "Hardcoded paths are unchanged. Sign out and back in afterwards. "
+                    "Undo is available in Recovery. Continue?", parent=self):
+                return
+            self.work(lambda: temp_redirect.redirect(self.manager, source, base, plan),
+                      lambda _: self.action_done("Future Temp location configured. Sign out of Windows and back in to use it consistently. "
+                           "Existing files were left in place; no space was freed. Use Clean up for old unused Temp files. "
+                           "Use Recovery → Undo saved registry edits to restore the original settings."))
+        self.work(lambda: temp_redirect.preview(self.manager, source, base), reviewed)
+
+    def add_junction(self):
+        dialog = tk.Toplevel(self)
+        dialog.title("Add folder junction")
+        window_size(dialog, 560, 300, 480, 280)
+        dialog.transient(self)
+        dialog.grab_set()
+        body = ttk.Frame(dialog, padding=12)
+        body.pack(fill="both", expand=True)
+        controls = ttk.Frame(body)
+        controls.pack(side="bottom", fill="x", pady=(10, 0))
+        wrapped_label(body, text="Link a missing original AppData folder to its already-moved destination. "
+                      "Existing data is never replaced. Junctions work for folders, not individual files.").pack(fill="x", pady=(0, 8))
+        source = tk.StringVar(value=str(self.profile / "AppData" / "Local") + "\\")
+        target = tk.StringVar(value=self.destination.get())
+        for title, variable in (("Original folder path (must not exist)", source), ("Existing destination folder", target)):
+            ttk.Label(body, text=title).pack(anchor="w", pady=(6, 3))
+            row = ttk.Frame(body)
+            row.pack(fill="x")
+            ttk.Entry(row, textvariable=variable).pack(side="left", fill="x", expand=True)
+            if variable is target:
+                def browse():
+                    folder = filedialog.askdirectory(title="Choose the relocated app folder", parent=dialog)
+                    if folder:
+                        target.set(folder)
+                icon_button(row, "Browse destination", browse, name="open").pack(side="left", padx=(4, 0))
+        def accept():
+            original, destination = Path(source.get()), Path(target.get())
+            protected = self.protected_mode.get()
+            dialog.destroy()
+            def reviewed(plan):
+                if messagebox.askyesno("Create folder junction?", f"Original path:\n{plan['source']}\n\nDestination:\n{plan['target']}\n\n"
+                                      "Accessing the original path will open the destination data. No files will be copied or deleted. Create this link?", parent=self):
+                    self.work(lambda: self.manager.add_junction(original, destination, protected_mode=protected, preview=plan),
+                              lambda _: self.action_done("Folder junction created and verified. The original path now opens the destination. Scan again to refresh the list."))
+            self.work(lambda: self.manager.junction_preview(original, destination, protected_mode=protected), reviewed)
+        icon_button(controls, "Review folder junction", accept, name="link", primary=True).pack(side="right")
+        icon_button(controls, "Cancel", dialog.destroy, name="close").pack(side="right", padx=4)
 
     def retry_copy(self):
         record = self.selected_record()
@@ -586,23 +781,27 @@ class App(tk.Tk):
                               protected_mode=record.get("protected_mode", False))
 
     def registry_flow(self, source, target, *, relocation, mode="new", protected_mode=False, preview=None):
+        verify_copies = (preview or {}).get("verify_copies", True)
         def preview_done(result):
             matches, skipped = result
             def accepted(indices):
                 changes = [matches[index] for index in indices]
-                description = (f"Move {source.name}\n\nFrom: {source}\nTo: {target}\n\nThe copy is verified before the original data is permanently removed. No original backup is kept. A folder link preserves the old path.\n\n" if relocation else f"Update registry references for the existing link:\n{source}\n→ {target}\n\n")
+                safety_note = ("The copy is verified before the original data is permanently removed." if verify_copies else
+                               "WARNING: COPIED-DATA VERIFICATION IS OFF. The original will be permanently deleted after the copy reports success. Damaged or incomplete copies may go undetected, causing permanent data loss.")
+                description = (f"Move {source.name}\n\nFrom: {source}\nTo: {target}\n\n{safety_note} No original backup is kept. A folder link preserves the old path.\n\n" if relocation else f"Update registry references for the existing link:\n{source}\n→ {target}\n\n")
                 if relocation:
                     description += f"Destination choice: {dict(new='New folder', merge='Merge / resume', overwrite='Replace conflicting files', restart='Clear and restart')[mode]}. Copied files use destination access permissions.\n"
                     if preview is not None:
                         _, removed = Manager.destination_changes(preview, mode)
                         description += f"{len(removed)} existing destination items will be permanently deleted without backup before copying.\n\n"
                 description += f"Update {len(changes)} selected registry references. Original registry values are saved for undo.\n\nClose this app and its background processes before continuing. Proceed?"
-                if not messagebox.askyesno("Confirm relocation" if relocation else "Confirm registry updates", description, parent=self):
+                if not messagebox.askyesno("Confirm relocation" if relocation else "Confirm registry updates", description,
+                                          icon="warning" if relocation and not verify_copies else "question", parent=self):
                     return
                 def execute():
                     if relocation:
                         record = self.manager.relocate(source, target.parent.parent, mode=mode,
-                                                       protected_mode=protected_mode, preview=preview)
+                                                       protected_mode=protected_mode, preview=preview, verify_copies=verify_copies)
                     else:
                         plain_path(source.parent)
                         if not source.is_junction() or source.resolve() != target.resolve():
@@ -649,7 +848,8 @@ class App(tk.Tk):
         record, report = result
         self.refresh_history()
         self.show_page("Recovery")
-        messagebox.showinfo("Changes complete", f"{record['source']}\n→ {record['target']}\n\n{report['changed']} registry values updated. {len(report['skipped'])} skipped.\nOriginal registry values are saved in Recovery.\n\nSuccessful relocations retain no original data backup. Scan again to refresh the folder list.", parent=self)
+        note = "\n\nCopied-data verification was skipped. Original data was removed without verifying its copied contents." if not record.get("verify_copies", True) else ""
+        messagebox.showinfo("Changes complete", f"{record['source']}\n→ {record['target']}\n\n{report['changed']} registry values updated. {len(report['skipped'])} skipped.\nOriginal registry values are saved in Recovery.\n\nSuccessful relocations retain no original data backup.{note} Scan again to refresh the folder list.", parent=self)
 
     def remove_folder(self):
         folder = self.selected_folder()
@@ -686,8 +886,8 @@ class App(tk.Tk):
             size = recovery_size(record)
             status = "Relocated · cleanup pending" if record["status"] == "deleting" and record["kind"] == "relocation" else record["status"]
             if status == "relocated":
-                status = "Relocated · original removed"
-            needs_review = record["status"] in {"preparing", "switching", "restoring", "needs attention", "copy failed"}
+                status = "Relocated · original removed" if record.get("verify_copies", True) else "Relocated · verification skipped"
+            needs_review = record["status"] in {"preparing", "switching", "restoring", "needs attention", "copy failed", "linking", "redirecting"}
             self.history_tree.insert("", "end", iid=str(index), values=(record["created"], record["kind"], Path(record["source"]).name,
                                      "Review" if needs_review else format_size(size), status))
             total += size
@@ -713,6 +913,10 @@ class App(tk.Tk):
             status = record["status"]
             if status == "relocated":
                 detail += "\nOriginal data already removed. Nothing remains to free; this row is history."
+            elif record["kind"] == "Temp redirection":
+                detail += "\nFuture Temp settings only; existing files were not moved. No space freed. Sign out and back in after changes. Undo settings with Undo saved registry edits."
+            elif status == "junction added":
+                detail += "\nFolder junction added. Original path opens destination data; no files were copied or deleted."
             elif status == "retried":
                 detail += "\nReplaced by a later relocation attempt. Use its newer history entry."
             elif status in {"backup removed", "restored", "not moved", "registry updated"}:
@@ -723,6 +927,8 @@ class App(tk.Tk):
                 detail += f"\nRemaining recovery data: {format_size(recovery_size(record))}"
             if record.get("error") and status != "retried":
                 detail += f"\nAttention: {record['error']}"
+            if not record.get("verify_copies", True):
+                detail += "\nCopied-data verification was explicitly skipped. Original cleanup does not compare the destination contents."
             self.history_info.set(detail)
 
     def restore(self):
@@ -733,6 +939,12 @@ class App(tk.Tk):
     def undo_registry(self):
         record = self.selected_record()
         if not record:
+            return
+        if record.get("temp_registry"):
+            if messagebox.askyesno("Undo Temp settings?", "Restore the saved TEMP and TMP settings? Later edits are left untouched. "
+                                  "Sign out and back in afterwards. No files will be moved or deleted.", parent=self):
+                self.work(lambda: temp_redirect.undo(record, self.store),
+                          lambda report: self.action_done(f"Restored {report['changed']} settings; {len(report['skipped'])} need attention. Sign out and back in after restoring Temp settings."))
             return
         if not record.get("registry"):
             messagebox.showinfo("No registry edits", "This operation has no saved registry edits.", parent=self)
@@ -751,6 +963,9 @@ class App(tk.Tk):
             return
         skipped = len(selected) - len(records)
         note = f"\n\n{skipped} other selected history entries will be left unchanged." if skipped else ""
+        unchecked = sum(not record.get("verify_copies", True) for record in records)
+        if unchecked:
+            note += f"\n\nWARNING: {unchecked} selected moves skipped copied-data verification. Their originals will be deleted without comparing destination contents."
         if messagebox.askyesno("Permanently free space?", f"Permanently delete {len(records)} selected recovery copies?\n\nUp to {format_size(sum(recovery_size(item) for item in records))} can be released. This cannot be undone and does not use the Recycle Bin.\n\nFor completed moves with pending cleanup, only leftover original data is deleted; the linked destination stays in use.{note}", icon="warning", parent=self):
             self.work(lambda: self.batch(records, self.manager.discard), self.batch_done)
 
@@ -765,7 +980,7 @@ class App(tk.Tk):
             if not records:
                 messagebox.showinfo("No completed history to clear", "Pending, failed, and uncertain operations stay in Recovery until they are resolved.", parent=self)
                 return
-            undo = sum(bool(record.get("registry")) for record in records)
+            undo = sum(bool(record.get("registry") or record.get("temp_registry")) for record in records)
             note = (f"\n\n{undo} entries contain saved registry edits. Clearing them also removes their registry undo information. "
                     "Use Export history first if you want to keep those records." if undo else "")
             if messagebox.askyesno("Clear completed history?", f"Remove {len(records)} completed entries from the Recovery list?\n\nThis clears history only. No app files or registry values will be changed. Pending and failed operations will remain.{note}\n\nCleared history cannot be restored here.", icon="warning", parent=self):
@@ -775,12 +990,18 @@ class App(tk.Tk):
 
     def batch(self, records, action):
         completed, errors = 0, []
-        for record in records:
-            try:
-                action(record)
-                completed += 1
-            except (OSError, SafetyError) as exc:
-                errors.append(f"{record['source']}: {exc}")
+        report_overall = self.manager.overall
+        try:
+            for index, record in enumerate(records):
+                self.manager.overall = lambda value, index=index: report_overall(100 * (index + value / 100) / max(len(records), 1))
+                try:
+                    action(record)
+                    completed += 1
+                except (OSError, SafetyError) as exc:
+                    errors.append(f"{record['source']}: {exc}")
+                report_overall(100 * (index + 1) / max(len(records), 1))
+        finally:
+            self.manager.overall = report_overall
         return completed, errors
 
     def batch_done(self, result):

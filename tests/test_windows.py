@@ -1,6 +1,7 @@
 import os
 from pathlib import Path
 import sys
+import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -63,6 +64,26 @@ class LockDiagnosticsTests(unittest.TestCase):
             path = Path(temp) / "file.txt"
             path.write_text("data")
             self.assertEqual(windows._restart_manager_users(path), [])
+
+    @unittest.skipUnless(os.name == "nt", "Windows file-sharing and owner lookup")
+    def test_real_lock_reports_holder_and_releases_when_test_process_exits(self):
+        with tempfile.TemporaryDirectory(prefix="APCleaner-owner-test-") as temp:
+            path = Path(temp) / "held.txt"
+            path.write_text("isolated test data")
+            child = subprocess.Popen([sys.executable, "-u", "-c",
+                                      'import sys; f=open(sys.argv[1], "rb"); print("ready", flush=True); sys.stdin.readline(); f.close()',
+                                      str(path)], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                     stderr=subprocess.PIPE, text=True, creationflags=subprocess.CREATE_NO_WINDOW)
+            try:
+                self.assertEqual(child.stdout.readline().strip(), "ready")
+                with self.assertRaises(OSError):
+                    windows.check_relocation_access(path)
+                self.assertTrue(any(user["pid"] == child.pid for user in windows.file_users(path)))
+                self.assertEqual(path.read_text(), "isolated test data")
+            finally:
+                child.communicate("\n", timeout=10)
+            windows.check_relocation_access(path)
+            self.assertEqual(path.read_text(), "isolated test data")
 
 
 if __name__ == "__main__":
